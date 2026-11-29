@@ -60,6 +60,8 @@ from notifications import (
     mark_all_notifications_as_read,
     cleanup_notifications_for_post,
     mark_dm_notifications_read,
+    cleanup_comment_reaction_notification,
+    cleanup_notifications_for_comment,
 )
 
 load_dotenv()
@@ -1502,6 +1504,11 @@ def create_comment():
                 comment_id=new_comment_id
             )
 
+    doc['reaction_count'] = 0
+    doc['reaction_counts'] = {}
+    doc['my_reaction'] = None
+    doc['has_reacted'] = False
+
     return jsonify({
         'result': 'success',
         'msg': 'Comment created successfully',
@@ -1513,7 +1520,7 @@ def create_comment():
 def get_comments():
     """
     Mengambil seluruh komentar dari suatu postingan, diurutkan kronologis.
-    Memeriksa token JWT untuk menentukan flag 'is_mine' bagi pengguna aktif.
+    Memeriksa token JWT untuk menentukan flag 'is_mine' serta metadata reaksi batch.
     """
     payload = get_current_user_from_token()
     if not payload:
@@ -1547,18 +1554,31 @@ def get_comments():
 
     # 2. Ambil komentar terurut ascending berdasarkan waktu pembuatan (sembunyikan dari pengguna yang diblokir)
     blocked_related = get_all_blocked_relation_usernames(current_user) if current_user else set()
-    comments_cursor = db.comments.find({'post_id': str(post_id_receive)}).sort('created_at', 1)
+    raw_comments = [
+        c for c in db.comments.find({'post_id': str(post_id_receive)}).sort('created_at', 1)
+        if c.get('username') not in blocked_related
+    ]
+
+    # Batch aggregation reaksi komentar & reply (mencegah N+1 query)
+    active_cids = [str(c['_id']) for c in raw_comments if not c.get('is_deleted', False)]
+    reactions_map = _batch_comment_reactions_metadata(active_cids, current_user, blocked_users=blocked_related)
+
     comments_list = []
-    for c in comments_cursor:
-        if c.get('username') in blocked_related:
-            continue
+    for c in raw_comments:
+        cid = str(c['_id'])
         is_deleted = bool(c.get('is_deleted', False))
         is_mine = (c.get('username') == current_user)
         # Sembunyikan konten asli jika komentar telah dihapus (soft delete)
         content_display = "[Komentar ini telah dihapus oleh pengguna]" if is_deleted else c.get('content', '')
 
+        rx_meta = (
+            {'reaction_count': 0, 'reaction_counts': {}, 'my_reaction': None, 'has_reacted': False}
+            if is_deleted
+            else reactions_map.get(cid, {'reaction_count': 0, 'reaction_counts': {}, 'my_reaction': None, 'has_reacted': False})
+        )
+
         comments_list.append({
-            '_id': str(c['_id']),
+            '_id': cid,
             'post_id': str(c.get('post_id')),
             'parent_comment_id': str(c.get('parent_comment_id')) if c.get('parent_comment_id') else None,
             'username': c.get('username'),
@@ -1568,7 +1588,11 @@ def get_comments():
             'created_at': c.get('created_at'),
             'updated_at': c.get('updated_at'),
             'is_deleted': is_deleted,
-            'is_mine': is_mine
+            'is_mine': is_mine,
+            'reaction_count': rx_meta['reaction_count'],
+            'reaction_counts': rx_meta['reaction_counts'],
+            'my_reaction': rx_meta['my_reaction'],
+            'has_reacted': rx_meta['has_reacted'],
         })
 
     return jsonify({
@@ -1582,7 +1606,7 @@ def get_comments():
 def delete_comment():
     """
     Menghapus komentar milik pengguna aktif menggunakan soft delete (is_deleted: True).
-    Mempertahankan integritas relasi nested reply.
+    Mempertahankan integritas relasi nested reply serta membersihkan reaksi terkait.
     """
     payload = get_current_user_from_token()
     if not payload:
@@ -1622,7 +1646,7 @@ def delete_comment():
             'msg': 'Comment is already deleted'
         }), 400
 
-    # 4. Soft delete
+    # 4. Soft delete & bersihkan reaksi komentar + notifikasi reaksinya
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     db.comments.update_one(
         {'_id': ObjectId(comment_id_receive)},
@@ -1634,6 +1658,9 @@ def delete_comment():
             }
         }
     )
+    if hasattr(db, 'comment_reactions'):
+        db.comment_reactions.delete_many({'target_id': str(comment_id_receive)})
+    cleanup_notifications_for_comment(comment_id_receive)
 
     return jsonify({
         'result': 'success',
@@ -2755,6 +2782,8 @@ def delete_account():
     if post_ids:
         db.posts.delete_many({'original_post_id': {'$in': post_ids}})
         db.comments.delete_many({'post_id': {'$in': post_ids}})
+        if hasattr(db, 'comment_reactions'):
+            db.comment_reactions.delete_many({'post_id': {'$in': post_ids}})
         db.bookmarks.delete_many({'post_id': {'$in': post_ids}})
         db.likes.delete_many({'post_id': {'$in': post_ids}})
         db.stars.delete_many({'post_id': {'$in': post_ids}})
@@ -2764,6 +2793,8 @@ def delete_account():
 
     # 3. Hapus interaksi yang dilakukan oleh user
     db.comments.delete_many({'username': current_username})
+    if hasattr(db, 'comment_reactions'):
+        db.comment_reactions.delete_many({'username': current_username})
     db.bookmarks.delete_many({'username': current_username})
     db.likes.delete_many({'username': current_username})
     db.stars.delete_many({'username': current_username})
@@ -4286,6 +4317,8 @@ def delete_post_endpoint(post_id=None):
     db.stars.delete_many({'post_id': target_pid})
     db.thumbs.delete_many({'post_id': target_pid})
     db.comments.delete_many({'post_id': target_pid})
+    if hasattr(db, 'comment_reactions'):
+        db.comment_reactions.delete_many({'post_id': target_pid})
     db.posts.delete_many({'original_post_id': target_pid, 'post_type': 'repost'})
     cleanup_notifications_for_post(target_pid)
 
@@ -7487,6 +7520,337 @@ def delete_dm_message_for_self_api(message_id):
         'msg': 'Pesan dihapus untuk Anda.',
         'message_id': str(msg_doc['_id']),
         'conversation_id': str(conv_doc['_id']),
+    }), 200
+
+
+# ==========================================
+# COMMENT & REPLY REACTIONS SUBSYSTEM
+# ==========================================
+
+COMMENT_REACTION_TYPES = ("like", "love", "haha", "wow", "sad", "angry")
+COMMENT_REACTION_EMOJIS = {
+    "like": "❤️",
+    "love": "🥰",
+    "haha": "😂",
+    "wow": "😮",
+    "sad": "😢",
+    "angry": "😡",
+}
+
+
+def _batch_comment_reactions_metadata(comment_ids: list, current_username: str = None, blocked_users: set = None) -> dict:
+    """
+    Mengambil ringkasan reaksi untuk sekumpulan komentar/reply dalam satu batch query
+    untuk menghindari N+1 database queries.
+    """
+    if not comment_ids or not hasattr(db, "comment_reactions"):
+        return {}
+
+    clean_ids = [str(cid) for cid in comment_ids if cid]
+    if not clean_ids:
+        return {}
+
+    blocked_set = set(blocked_users) if blocked_users else set()
+    summary = {
+        cid: {
+            "reaction_count": 0,
+            "reaction_counts": {},
+            "my_reaction": None,
+            "has_reacted": False,
+        }
+        for cid in clean_ids
+    }
+
+    rows = db.comment_reactions.find(
+        {"target_id": {"$in": clean_ids}},
+        {"target_id": 1, "username": 1, "reaction_type": 1},
+    )
+    for row in rows:
+        cid = str(row.get("target_id", ""))
+        uname = row.get("username")
+        rtype = row.get("reaction_type")
+        if cid not in summary or rtype not in COMMENT_REACTION_TYPES:
+            continue
+        if uname and uname in blocked_set and uname != current_username:
+            continue
+
+        entry = summary[cid]
+        entry["reaction_count"] += 1
+        entry["reaction_counts"][rtype] = entry["reaction_counts"].get(rtype, 0) + 1
+        if current_username and uname == current_username:
+            entry["my_reaction"] = rtype
+            entry["has_reacted"] = True
+
+    return summary
+
+
+def _get_accessible_comment_or_error(comment_id: str, current_username: str):
+    """
+    Memvalidasi format comment_id, keberadaan komentar/reply, status tidak terhapus,
+    keberadaan post induk, serta batasan privasi, blokir, dan akun aktif.
+    """
+    if not comment_id or not ObjectId.is_valid(comment_id):
+        return None, None, (jsonify({"result": "fail", "msg": "Invalid comment ID format"}), 400)
+
+    comment_doc = db.comments.find_one({"_id": ObjectId(comment_id)})
+    if not comment_doc:
+        return None, None, (jsonify({"result": "fail", "msg": "Comment not found"}), 404)
+
+    if comment_doc.get("is_deleted", False):
+        return None, None, (jsonify({"result": "fail", "msg": "Cannot react to a deleted comment or reply"}), 400)
+
+    post_id_str = str(comment_doc.get("post_id", ""))
+    if not post_id_str or not ObjectId.is_valid(post_id_str):
+        return None, None, (jsonify({"result": "fail", "msg": "Parent post not found"}), 404)
+
+    post_doc = db.posts.find_one({"_id": ObjectId(post_id_str)})
+    if not post_doc:
+        return None, None, (jsonify({"result": "fail", "msg": "Parent post not found"}), 404)
+
+    if is_account_deactivated(current_username):
+        return None, None, (jsonify({"result": "fail", "msg": "Deactivated accounts cannot perform this action"}), 403)
+
+    if not _user_can_access_post(post_doc, current_username):
+        return None, None, (jsonify({"result": "fail", "msg": "You do not have access to this post"}), 403)
+
+    comment_author = comment_doc.get("username")
+    if comment_author and comment_author != current_username:
+        if has_block_relation(current_username, comment_author):
+            return None, None, (jsonify({"result": "fail", "msg": "Cannot react due to block restrictions"}), 403)
+        if not can_view_user_content(current_username, comment_author):
+            return None, None, (jsonify({"result": "fail", "msg": "You do not have permission to view or react to this comment"}), 403)
+
+    return comment_doc, post_doc, None
+
+
+def _get_single_comment_reaction_summary(comment_id: str, current_username: str) -> dict:
+    blocked_related = get_all_blocked_relation_usernames(current_username) if current_username else set()
+    meta_map = _batch_comment_reactions_metadata([comment_id], current_username, blocked_users=blocked_related)
+    return meta_map.get(str(comment_id), {
+        "reaction_count": 0,
+        "reaction_counts": {},
+        "my_reaction": None,
+        "has_reacted": False,
+    })
+
+
+@app.route('/api/comments/<comment_id>/reactions', methods=['POST', 'PUT'])
+def toggle_comment_reaction_api(comment_id):
+    """
+    Menambahkan, mengubah, atau menghapus reaksi (toggle) pada komentar maupun nested reply.
+    Satu pengguna hanya dapat memiliki satu reaksi aktif per target (race-safe dengan unique index).
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    json_body = request.get_json(silent=True) if request.is_json else None
+    src = json_body if json_body is not None else request.form
+
+    # Tolak upaya IDOR / spoofing identitas user lain melalui body request
+    spoof_user = src.get('username') or src.get('user_id')
+    if spoof_user and str(spoof_user).strip() != current_username:
+        return jsonify({'result': 'fail', 'msg': 'Identity spoofing is forbidden'}), 403
+
+    raw_type = src.get('reaction_type') or src.get('type') or ''
+    reaction_type = str(raw_type).strip().lower()
+    if reaction_type not in COMMENT_REACTION_TYPES:
+        return jsonify({
+            'result': 'fail',
+            'msg': f"Invalid reaction type. Allowed: {', '.join(COMMENT_REACTION_TYPES)}"
+        }), 400
+
+    comment_doc, post_doc, err_resp = _get_accessible_comment_or_error(comment_id, current_username)
+    if err_resp:
+        return err_resp
+
+    target_id = str(comment_doc['_id'])
+    post_id = str(post_doc['_id'])
+    target_type = 'reply' if comment_doc.get('parent_comment_id') else 'comment'
+    comment_owner = comment_doc.get('username')
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    existing = db.comment_reactions.find_one({
+        'target_id': target_id,
+        'username': current_username,
+    })
+
+    action = 'added'
+    if existing:
+        if existing.get('reaction_type') == reaction_type:
+            # Klik reaksi yang sama -> hapus (toggle off)
+            db.comment_reactions.delete_one({'_id': existing['_id']})
+            action = 'removed'
+            if comment_owner and comment_owner != current_username:
+                cleanup_comment_reaction_notification(comment_owner, current_username, target_id)
+        else:
+            # Pilih reaksi berbeda -> perbarui reaksi aktif
+            db.comment_reactions.update_one(
+                {'_id': existing['_id']},
+                {'$set': {'reaction_type': reaction_type, 'updated_at': now_iso}}
+            )
+            action = 'updated'
+    else:
+        doc = {
+            'target_id': target_id,
+            'target_type': target_type,
+            'post_id': post_id,
+            'username': current_username,
+            'reaction_type': reaction_type,
+            'created_at': now_iso,
+            'updated_at': now_iso,
+        }
+        try:
+            db.comment_reactions.insert_one(doc)
+        except DuplicateKeyError:
+            # Tangani race condition request bersamaan secara aman
+            db.comment_reactions.update_one(
+                {'target_id': target_id, 'username': current_username},
+                {'$set': {'reaction_type': reaction_type, 'updated_at': now_iso}}
+            )
+            action = 'updated'
+
+    # Notifikasi hanya saat menambahkan/mengubah reaksi pada komentar/reply pengguna lain (tanpa mute/block)
+    if action in ('added', 'updated') and comment_owner and comment_owner != current_username:
+        if not is_muted(comment_owner, current_username) and not has_block_relation(comment_owner, current_username):
+            emoji = COMMENT_REACTION_EMOJIS.get(reaction_type, '')
+            kind_label = 'balasan' if target_type == 'reply' else 'komentar'
+            create_notification(
+                recipient=comment_owner,
+                actor=current_username,
+                notif_type='comment_reaction',
+                post_id=post_id,
+                comment_id=target_id,
+                action_type=reaction_type,
+                message=f"memberikan reaksi {emoji} ({reaction_type}) pada {kind_label} Anda."
+            )
+
+    summary = _get_single_comment_reaction_summary(target_id, current_username)
+    return jsonify({
+        'result': 'success',
+        'msg': f'Comment reaction {action}',
+        'action': action,
+        'target_id': target_id,
+        'target_type': target_type,
+        'post_id': post_id,
+        **summary,
+    }), 200
+
+
+@app.route('/api/comments/<comment_id>/reactions', methods=['DELETE'])
+def remove_comment_reaction_api(comment_id):
+    """Menghapus reaksi aktif milik pengguna saat ini pada komentar atau reply secara idempotent."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    comment_doc, post_doc, err_resp = _get_accessible_comment_or_error(comment_id, current_username)
+    if err_resp:
+        return err_resp
+
+    target_id = str(comment_doc['_id'])
+    comment_owner = comment_doc.get('username')
+
+    res = db.comment_reactions.delete_one({'target_id': target_id, 'username': current_username})
+    if comment_owner and comment_owner != current_username:
+        cleanup_comment_reaction_notification(comment_owner, current_username, target_id)
+
+    summary = _get_single_comment_reaction_summary(target_id, current_username)
+    return jsonify({
+        'result': 'success',
+        'msg': 'Comment reaction removed' if getattr(res, 'deleted_count', 0) > 0 else 'No active reaction to remove',
+        'target_id': target_id,
+        'post_id': str(post_doc['_id']),
+        **summary,
+    }), 200
+
+
+@app.route('/api/comments/<comment_id>/reactions', methods=['GET'])
+def get_comment_reactions_api(comment_id):
+    """Mengambil ringkasan jumlah, breakdown per tipe, dan status reaksi pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    comment_doc, post_doc, err_resp = _get_accessible_comment_or_error(comment_id, current_username)
+    if err_resp:
+        return err_resp
+
+    target_id = str(comment_doc['_id'])
+    summary = _get_single_comment_reaction_summary(target_id, current_username)
+    return jsonify({
+        'result': 'success',
+        'target_id': target_id,
+        'target_type': 'reply' if comment_doc.get('parent_comment_id') else 'comment',
+        'post_id': str(post_doc['_id']),
+        **summary,
+    }), 200
+
+
+@app.route('/api/comments/<comment_id>/reactions/users', methods=['GET'])
+def get_comment_reaction_users_api(comment_id):
+    """Mengambil daftar pengguna yang memberikan reaksi pada komentar/reply dengan filter opsional per tipe."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    comment_doc, post_doc, err_resp = _get_accessible_comment_or_error(comment_id, current_username)
+    if err_resp:
+        return err_resp
+
+    target_id = str(comment_doc['_id'])
+    filter_type = (request.args.get('type') or '').strip().lower()
+    if filter_type and filter_type not in COMMENT_REACTION_TYPES:
+        return jsonify({'result': 'fail', 'msg': 'Invalid reaction type filter'}), 400
+
+    limit_raw = (request.args.get('limit') or '50').strip()
+    try:
+        limit = max(1, min(int(limit_raw), 100))
+    except ValueError:
+        return jsonify({'result': 'fail', 'msg': 'Invalid limit parameter'}), 400
+
+    query = {'target_id': target_id}
+    if filter_type:
+        query['reaction_type'] = filter_type
+
+    blocked_related = get_all_blocked_relation_usernames(current_username) if current_username else set()
+    rows = [
+        r for r in db.comment_reactions.find(query).sort([('updated_at', -1), ('_id', -1)]).limit(limit)
+        if r.get('username') not in blocked_related
+    ]
+
+    usernames = list({r.get('username') for r in rows if r.get('username')})
+    users_map = {}
+    if usernames:
+        for u in db.users.find({'username': {'$in': usernames}}, {'password': 0}):
+            if not u.get('is_deactivated'):
+                users_map[u['username']] = u
+
+    users_list = []
+    for r in rows:
+        uname = r.get('username')
+        u = users_map.get(uname)
+        if not u:
+            continue
+        users_list.append({
+            'username': uname,
+            'profile_name': u.get('profile_name', uname),
+            'profile_pic_real': u.get('profile_pic_real', 'profile_pics/profile_placeholder.png'),
+            'reaction_type': r.get('reaction_type'),
+            'updated_at': r.get('updated_at', ''),
+        })
+
+    summary = _get_single_comment_reaction_summary(target_id, current_username)
+    return jsonify({
+        'result': 'success',
+        'target_id': target_id,
+        'users': users_list,
+        'total': len(users_list),
+        **summary,
     }), 200
 
 

@@ -293,6 +293,9 @@ class _MockDB:
         self.messages = _MockCollection()
         self.blocks = _MockCollection()
         self.mutes = _MockCollection()
+        self.comment_reactions = _MockCollection()
+        self.follow_requests = _MockCollection()
+        self.reports = _MockCollection()
 
 
 def run_tests(use_mock_db=False):

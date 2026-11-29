@@ -1038,6 +1038,263 @@ function build_comment_tree(comments) {
   return roots;
 }
 
+const COMMENT_REACTIONS = [
+  { type: 'like', emoji: '❤️', label: 'Like' },
+  { type: 'love', emoji: '🥰', label: 'Love' },
+  { type: 'haha', emoji: '😂', label: 'Haha' },
+  { type: 'wow', emoji: '😮', label: 'Wow' },
+  { type: 'sad', emoji: '😢', label: 'Sad' },
+  { type: 'angry', emoji: '😡', label: 'Angry' }
+];
+window.commentReactionCache = window.commentReactionCache || {};
+
+function _get_comment_reaction_meta(type) {
+  return COMMENT_REACTIONS.find(r => r.type === type) || null;
+}
+
+function _build_comment_reaction_summary_html(commentId, reactionCount, reactionCounts) {
+  if (!reactionCount || reactionCount <= 0) {
+    return '';
+  }
+  const counts = reactionCounts || {};
+  const icons = COMMENT_REACTIONS
+    .filter(r => (counts[r.type] || 0) > 0)
+    .sort((a, b) => (counts[b.type] || 0) - (counts[a.type] || 0))
+    .slice(0, 3)
+    .map(r => `<span>${r.emoji}</span>`)
+    .join('');
+  return `
+    <button type="button"
+            class="comment-reaction-summary"
+            onclick="open_comment_reactions_modal('${escapeHtml(commentId)}', event)"
+            title="Lihat pengguna yang bereaksi">
+      <span class="inline-flex items-center leading-none">${icons || '👍'}</span>
+      <span class="font-semibold">${reactionCount}</span>
+    </button>
+  `;
+}
+
+function _render_comment_reaction_control(node, isStitch) {
+  const cid = node._id;
+  const rxCount = Number(node.reaction_count || 0);
+  const rxCounts = node.reaction_counts || {};
+  const myRx = node.my_reaction || null;
+
+  window.commentReactionCache[cid] = {
+    reaction_count: rxCount,
+    reaction_counts: { ...rxCounts },
+    my_reaction: myRx
+  };
+
+  const activeMeta = _get_comment_reaction_meta(myRx);
+  const btnText = activeMeta
+    ? `<span>${activeMeta.emoji}</span><span>${activeMeta.label}</span>`
+    : `<i class="fa fa-smile-o ${isStitch ? 'text-[12px]' : ''}"></i><span>React</span>`;
+  const activeClass = activeMeta ? 'is-active' : '';
+
+  const optionsHtml = COMMENT_REACTIONS.map(r => {
+    const sel = myRx === r.type ? 'is-selected' : '';
+    return `<button type="button" class="comment-reaction-option ${sel}" title="${r.label}" aria-label="${r.label}" onclick="react_to_comment('${escapeHtml(cid)}', '${r.type}', event)">${r.emoji}</button>`;
+  }).join('');
+
+  const summaryHtml = _build_comment_reaction_summary_html(cid, rxCount, rxCounts);
+  const triggerCls = isStitch
+    ? `hover:text-primary transition-colors font-medium cursor-pointer border-0 bg-transparent p-0 text-inherit flex items-center gap-1 text-[12px] comment-reaction-btn ${activeClass}`
+    : `level-item is-size-7 has-text-grey comment-reaction-btn ${activeClass}`;
+
+  return `
+    <div class="comment-reaction-wrap mr-2" id="comment-reaction-wrap-${escapeHtml(cid)}">
+      <button type="button"
+              id="comment-reaction-btn-${escapeHtml(cid)}"
+              class="${triggerCls}"
+              onclick="toggle_comment_reaction_picker('${escapeHtml(cid)}', event)">
+        ${btnText}
+      </button>
+      <div class="comment-reaction-picker" role="menu" aria-label="Pilih reaksi komentar">
+        ${optionsHtml}
+      </div>
+    </div>
+    <span id="comment-reaction-summary-${escapeHtml(cid)}" class="inline-flex items-center mr-2">${summaryHtml}</span>
+  `;
+}
+
+function _update_comment_reaction_dom(commentId, state) {
+  const $btn = $(`#comment-reaction-btn-${commentId}`);
+  const $wrap = $(`#comment-reaction-wrap-${commentId}`);
+  const $summary = $(`#comment-reaction-summary-${commentId}`);
+  const isStitch = $('body').hasClass('bg-background');
+  const activeMeta = _get_comment_reaction_meta(state.my_reaction);
+
+  if (activeMeta) {
+    $btn.addClass('is-active').html(`<span>${activeMeta.emoji}</span><span>${activeMeta.label}</span>`);
+  } else {
+    $btn.removeClass('is-active').html(`<i class="fa fa-smile-o ${isStitch ? 'text-[12px]' : ''}"></i><span>React</span>`);
+  }
+
+  $wrap.find('.comment-reaction-option').removeClass('is-selected');
+  if (state.my_reaction) {
+    $wrap.find(`.comment-reaction-option[aria-label="${activeMeta ? activeMeta.label : ''}"]`).addClass('is-selected');
+  }
+  $summary.html(_build_comment_reaction_summary_html(commentId, state.reaction_count, state.reaction_counts));
+}
+
+function toggle_comment_reaction_picker(commentId, event) {
+  if (event) event.stopPropagation();
+  const $wrap = $(`#comment-reaction-wrap-${commentId}`);
+  const wasOpen = $wrap.hasClass('is-open');
+  $('.comment-reaction-wrap.is-open').removeClass('is-open');
+  if (!wasOpen) {
+    $wrap.addClass('is-open');
+  }
+}
+
+$(document).on('click', function (e) {
+  if (!$(e.target).closest('.comment-reaction-wrap').length) {
+    $('.comment-reaction-wrap.is-open').removeClass('is-open');
+  }
+});
+
+function react_to_comment(commentId, reactionType, event) {
+  if (event) event.stopPropagation();
+  $(`#comment-reaction-wrap-${commentId}`).removeClass('is-open');
+
+  const prev = window.commentReactionCache[commentId]
+    ? { reaction_count: window.commentReactionCache[commentId].reaction_count, reaction_counts: { ...(window.commentReactionCache[commentId].reaction_counts || {}) }, my_reaction: window.commentReactionCache[commentId].my_reaction }
+    : { reaction_count: 0, reaction_counts: {}, my_reaction: null };
+
+  // Optimistic update dengan rollback aman jika request gagal
+  const next = {
+    reaction_count: prev.reaction_count,
+    reaction_counts: { ...prev.reaction_counts },
+    my_reaction: prev.my_reaction
+  };
+  if (prev.my_reaction === reactionType) {
+    next.my_reaction = null;
+    next.reaction_count = Math.max(0, next.reaction_count - 1);
+    if (next.reaction_counts[reactionType]) {
+      next.reaction_counts[reactionType] = Math.max(0, next.reaction_counts[reactionType] - 1);
+      if (next.reaction_counts[reactionType] === 0) delete next.reaction_counts[reactionType];
+    }
+  } else {
+    if (prev.my_reaction) {
+      if (next.reaction_counts[prev.my_reaction]) {
+        next.reaction_counts[prev.my_reaction] = Math.max(0, next.reaction_counts[prev.my_reaction] - 1);
+        if (next.reaction_counts[prev.my_reaction] === 0) delete next.reaction_counts[prev.my_reaction];
+      }
+    } else {
+      next.reaction_count += 1;
+    }
+    next.my_reaction = reactionType;
+    next.reaction_counts[reactionType] = (next.reaction_counts[reactionType] || 0) + 1;
+  }
+
+  window.commentReactionCache[commentId] = next;
+  _update_comment_reaction_dom(commentId, next);
+
+  $.ajax({
+    type: 'POST',
+    url: `/api/comments/${encodeURIComponent(commentId)}/reactions`,
+    contentType: 'application/json',
+    data: JSON.stringify({ reaction_type: reactionType }),
+    success: function (res) {
+      if (res && res.result === 'success') {
+        const authoritative = {
+          reaction_count: Number(res.reaction_count || 0),
+          reaction_counts: res.reaction_counts || {},
+          my_reaction: res.my_reaction || null
+        };
+        window.commentReactionCache[commentId] = authoritative;
+        _update_comment_reaction_dom(commentId, authoritative);
+      } else {
+        window.commentReactionCache[commentId] = prev;
+        _update_comment_reaction_dom(commentId, prev);
+      }
+    },
+    error: function (xhr) {
+      window.commentReactionCache[commentId] = prev;
+      _update_comment_reaction_dom(commentId, prev);
+      handle_ajax_error(xhr, 'Gagal memperbarui reaksi komentar.');
+    }
+  });
+}
+
+function _ensure_comment_reactions_modal_dom() {
+  if ($('#sweeter-comment-reactions-modal').length) return;
+  $('body').append(`
+    <div id="sweeter-comment-reactions-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onclick="if(event.target===this) close_comment_reactions_modal()">
+      <div class="bg-surface-container-lowest w-full max-w-md rounded-2xl shadow-2xl overflow-hidden max-h-[80vh] flex flex-col border border-outline-variant/30" style="background:#fff;">
+        <div class="px-5 py-3.5 border-b border-surface-container flex items-center justify-between">
+          <h3 class="font-headline-sm text-base font-bold text-on-surface m-0">Reaksi Komentar</h3>
+          <button type="button" onclick="close_comment_reactions_modal()" class="w-8 h-8 rounded-full hover:bg-surface-container flex items-center justify-center border-0 bg-transparent cursor-pointer text-on-surface-variant" aria-label="Tutup">
+            <span class="material-symbols-outlined text-[20px]">close</span>
+          </button>
+        </div>
+        <div id="comment-reactions-modal-tabs" class="px-4 py-2 border-b border-surface-container flex items-center gap-1.5 overflow-x-auto"></div>
+        <div id="comment-reactions-modal-body" class="p-4 overflow-y-auto flex-1 flex flex-col gap-2.5"></div>
+      </div>
+    </div>
+  `);
+}
+
+function close_comment_reactions_modal() {
+  $('#sweeter-comment-reactions-modal').addClass('hidden');
+}
+
+function open_comment_reactions_modal(commentId, event, filterType = '') {
+  if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+  _ensure_comment_reactions_modal_dom();
+  $('#sweeter-comment-reactions-modal').removeClass('hidden');
+  $('#comment-reactions-modal-body').html('<div class="text-center py-6 text-on-surface-variant font-body-sm"><i class="fa fa-spinner fa-spin mr-2"></i>Memuat daftar reaksi...</div>');
+
+  const typeParam = filterType ? `?type=${encodeURIComponent(filterType)}` : '';
+  $.ajax({
+    type: 'GET',
+    url: `/api/comments/${encodeURIComponent(commentId)}/reactions/users${typeParam}`,
+    success: function (res) {
+      if (!res || res.result !== 'success') return;
+      const counts = res.reaction_counts || {};
+      const total = res.reaction_count || 0;
+
+      let tabsHtml = `<button type="button" onclick="open_comment_reactions_modal('${escapeHtml(commentId)}', null, '')" class="px-3 py-1 rounded-full text-xs font-semibold border-0 cursor-pointer ${!filterType ? 'bg-primary-container text-on-primary' : 'bg-surface-container text-on-surface-variant'}">Semua (${total})</button>`;
+      COMMENT_REACTIONS.forEach(r => {
+        const cnt = counts[r.type] || 0;
+        if (cnt > 0) {
+          const active = filterType === r.type ? 'bg-primary-container text-on-primary' : 'bg-surface-container text-on-surface-variant';
+          tabsHtml += `<button type="button" onclick="open_comment_reactions_modal('${escapeHtml(commentId)}', null, '${r.type}')" class="px-3 py-1 rounded-full text-xs font-semibold border-0 cursor-pointer ${active}">${r.emoji} ${cnt}</button>`;
+        }
+      });
+      $('#comment-reactions-modal-tabs').html(tabsHtml);
+
+      const users = res.users || [];
+      if (!users.length) {
+        $('#comment-reactions-modal-body').html('<div class="text-center py-6 text-on-surface-variant font-body-sm">Belum ada reaksi pada kategori ini.</div>');
+        return;
+      }
+      let listHtml = '';
+      users.forEach(u => {
+        const rxMeta = _get_comment_reaction_meta(u.reaction_type);
+        listHtml += `
+          <a href="/user/${encodeURIComponent(u.username)}" class="flex items-center justify-between gap-3 p-2 rounded-xl hover:bg-surface-container-low transition-colors no-underline text-inherit">
+            <div class="flex items-center gap-3 min-w-0">
+              <img src="${sanitizeAvatarUrl(u.profile_pic_real)}" alt="${escapeHtml(u.profile_name)}" class="w-9 h-9 rounded-full object-cover shrink-0"/>
+              <div class="min-w-0">
+                <div class="font-label-md text-sm font-semibold text-on-surface truncate">${escapeHtml(u.profile_name)}</div>
+                <div class="font-caption text-xs text-on-surface-variant truncate">@${escapeHtml(u.username)}</div>
+              </div>
+            </div>
+            <span class="text-lg shrink-0" title="${rxMeta ? rxMeta.label : ''}">${rxMeta ? rxMeta.emoji : ''}</span>
+          </a>
+        `;
+      });
+      $('#comment-reactions-modal-body').html(listHtml);
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal memuat daftar reaksi komentar.');
+      close_comment_reactions_modal();
+    }
+  });
+}
+
 function render_comment_nodes(nodes, post_id, depth) {
   let html = '';
   nodes.forEach(node => {
@@ -1061,8 +1318,11 @@ function render_comment_nodes(nodes, post_id, depth) {
       content_html = `<span class="comment-content-text">${escapeHtml(node.content)}</span>`;
     }
 
+    let isStitch = $('body').hasClass('bg-background');
+
     let actions_html = '';
     if (!is_deleted) {
+      actions_html += _render_comment_reaction_control(node, false);
       actions_html += `
         <a class="level-item is-sparta btn-action-reply is-size-7" data-username="${escapeHtml(node.username)}" onclick="open_reply_form(this, '${post_id}', '${node._id}')">
           <span class="icon is-small"><i class="fa fa-reply"></i></span>&nbsp;<span>Reply</span>
@@ -1088,11 +1348,10 @@ function render_comment_nodes(nodes, post_id, depth) {
       children_html = `<div class="comment-children">${render_comment_nodes(node.children, post_id, depth + 1)}</div>`;
     }
 
-    let isStitch = $('body').hasClass('bg-background');
-
     if (isStitch) {
       let stitch_actions = '';
       if (!is_deleted) {
+        stitch_actions += _render_comment_reaction_control(node, true);
         stitch_actions += `
           <button class="hover:text-primary transition-colors font-medium cursor-pointer border-0 bg-transparent p-0 text-inherit flex items-center gap-1 btn-action-reply text-[12px]" data-username="${escapeHtml(node.username)}" onclick="open_reply_form(this, '${post_id}', '${node._id}')">
             <i class="fa fa-reply text-[10px]"></i><span>Reply</span>
@@ -1903,6 +2162,10 @@ function render_notification_item(notif) {
     typeIcon = 'reply';
     typeBg = 'bg-tertiary-container text-on-tertiary-container';
     targetUrl = notif.post_exists && notif.post_id ? `/#${encodeURIComponent(notif.post_id)}` : 'javascript:void(0)';
+  } else if (notif.type === 'comment_reaction') {
+    typeIcon = 'add_reaction';
+    typeBg = 'bg-primary-container text-on-primary';
+    targetUrl = notif.post_exists && notif.post_id ? `/post/${encodeURIComponent(notif.post_id)}` : 'javascript:void(0)';
   } else if (notif.type === 'repost') {
     typeIcon = 'repeat';
     typeBg = 'bg-primary-container text-on-primary';

@@ -116,6 +116,11 @@ def init_indexes():
         db.messages.create_index([("recipient_id", 1), ("is_read", 1)])
         db.blocks.create_index([("blocker", 1), ("blocked", 1)], unique=True)
         db.mutes.create_index([("muter", 1), ("muted", 1)], unique=True)
+        # 32. Index untuk Comment & Reply Reactions
+        db.comment_reactions.create_index([("target_id", 1), ("username", 1)], unique=True)
+        db.comment_reactions.create_index([("target_id", 1), ("reaction_type", 1)])
+        db.comment_reactions.create_index([("post_id", 1), ("target_id", 1)])
+        db.comment_reactions.create_index([("username", 1), ("created_at", -1)])
     except Exception as e:
         print(f"Warning saat inisialisasi index MongoDB: {e}")
 

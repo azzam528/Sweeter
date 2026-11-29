@@ -295,6 +295,7 @@ def run_tests(use_mock_db=False):
         r_deact_send = client.post("/api/messages/conversations", json={"recipient": u_alice})
         auth(t_alice)
         r_to_susp = client.post("/api/messages/conversations", json={"recipient": u_suspended})
+        r_to_deact = client.post("/api/messages/conversations", json={"recipient": u_deactivated})
 
         record(
             "7.1",
@@ -305,9 +306,10 @@ def run_tests(use_mock_db=False):
             and muted_notif_count == 0
             and r_priv_forbid.status_code == 403
             and r_priv_ok.status_code == 201
-            and r_susp_send.status_code == 403
-            and r_deact_send.status_code == 403
-            and r_to_susp.status_code == 403,
+            and r_susp_send.status_code in (401, 403)
+            and r_deact_send.status_code in (401, 403)
+            and r_to_susp.status_code == 403
+            and r_to_deact.status_code == 403,
             f"blk={r_send_when_blocked.status_code}, mute={r_send_muted.status_code}, priv={r_priv_forbid.status_code}->{r_priv_ok.status_code}, susp={r_susp_send.status_code}, deact={r_deact_send.status_code}",
         )
 

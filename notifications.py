@@ -72,9 +72,31 @@ def create_notification(
         existing = db.notifications.find_one({
             'recipient': recipient,
             'actor': actor,
+            'type': notif_type,
             'comment_id': comment_id
         })
         if existing:
+            return str(existing['_id'])
+
+    # 3b. Deduplikasi Comment/Reply Reaction: perbarui jika masih unread agar perubahan reaksi tidak spam
+    elif notif_type == 'comment_reaction' and comment_id:
+        existing = db.notifications.find_one({
+            'recipient': recipient,
+            'actor': actor,
+            'type': 'comment_reaction',
+            'comment_id': comment_id,
+            'is_read': False
+        })
+        reaction_msg = message or f"memberikan reaksi {action_type or ''} pada komentar Anda.".strip()
+        if existing:
+            db.notifications.update_one(
+                {'_id': existing['_id']},
+                {'$set': {
+                    'action_type': action_type,
+                    'message': reaction_msg,
+                    'created_at': datetime.now(timezone.utc).isoformat()
+                }}
+            )
             return str(existing['_id'])
 
     # 4. Deduplikasi Repost: jika notifikasi repost unread dari actor pada post_id ini sudah ada
@@ -141,6 +163,8 @@ def create_notification(
             message = "mengomentari postingan Anda."
         elif notif_type == 'reply':
             message = "membalas komentar Anda."
+        elif notif_type == 'comment_reaction':
+            message = f"memberikan reaksi {action_type or ''} pada komentar Anda.".strip()
         elif notif_type == 'repost':
             message = "merepost postingan Anda."
         elif notif_type == 'quote':
@@ -326,6 +350,31 @@ def cleanup_notifications_for_post(post_id: str):
         return 0
     result = db.notifications.delete_many({'post_id': str(post_id)})
     return result.deleted_count
+
+
+def cleanup_comment_reaction_notification(recipient: str, actor: str, comment_id: str) -> int:
+    """Menghapus notifikasi reaksi komentar belum dibaca saat pengguna membatalkan reaksinya."""
+    if not recipient or not actor or not comment_id:
+        return 0
+    result = db.notifications.delete_many({
+        'recipient': recipient,
+        'actor': actor,
+        'type': 'comment_reaction',
+        'comment_id': str(comment_id),
+        'is_read': False
+    })
+    return getattr(result, 'deleted_count', 0)
+
+
+def cleanup_notifications_for_comment(comment_id: str) -> int:
+    """Membersihkan notifikasi reaksi terkait komentar yang dihapus."""
+    if not comment_id:
+        return 0
+    result = db.notifications.delete_many({
+        'comment_id': str(comment_id),
+        'type': 'comment_reaction'
+    })
+    return getattr(result, 'deleted_count', 0)
 
 
 def mark_dm_notifications_read(username: str, conversation_id: str) -> int:

@@ -474,3 +474,99 @@ input::-webkit-calendar-indicator {
         height: 38px;
     }
 }
+
+/* ========================================================
+   COMMENT & REPLY REACTIONS UI
+   ======================================================== */
+
+.comment-reaction-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
+.comment-reaction-picker {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 0;
+    z-index: 60;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    background: #ffffff;
+    border: 1px solid #d5c2c1;
+    border-radius: 9999px;
+    box-shadow: 0 8px 24px rgba(88, 48, 48, 0.16);
+    white-space: nowrap;
+}
+
+.comment-reaction-wrap.is-open .comment-reaction-picker {
+    display: inline-flex;
+}
+
+@media (hover: hover) {
+    .comment-reaction-wrap:hover .comment-reaction-picker {
+        display: inline-flex;
+    }
+}
+
+.comment-reaction-option {
+    width: 30px;
+    height: 30px;
+    border-radius: 9999px;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    font-size: 16px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+.comment-reaction-option:hover {
+    transform: scale(1.22);
+    background-color: #f4f3f1;
+}
+
+.comment-reaction-option.is-selected {
+    background-color: #ffdad9;
+}
+
+.comment-reaction-btn.is-active {
+    color: #583030 !important;
+    font-weight: 700 !important;
+}
+
+.comment-reaction-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 9999px;
+    background: #f4f3f1;
+    border: 1px solid rgba(213, 194, 193, 0.55);
+    font-size: 11px;
+    color: #514443;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+
+.comment-reaction-summary:hover {
+    background: #e9e8e6;
+}
+
+@media screen and (max-width: 640px) {
+    .comment-reaction-picker {
+        left: -6px;
+        gap: 2px;
+        padding: 4px 6px;
+    }
+    .comment-reaction-option {
+        width: 28px;
+        height: 28px;
+        font-size: 15px;
+    }
+}
