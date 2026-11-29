@@ -121,6 +121,10 @@
           </div>
           <span id="nav-dm-unread-badge" class="hidden bg-primary-container text-on-primary text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
         </a>
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/analytics">
+          <span class="material-symbols-outlined text-[22px]">analytics</span>
+          <span class="font-label-md text-label-md">Analytics</span>
+        </a>
         <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full bg-secondary-container text-on-secondary-container font-semibold transition-all no-underline" href="/user/{{ (current_user.username if current_user else user_info.username) | e }}">
           <span class="material-symbols-outlined text-[22px]">person</span>
           <span class="font-label-md text-label-md">Profile</span>

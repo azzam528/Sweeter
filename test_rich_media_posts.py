@@ -193,27 +193,35 @@ class _MockCollection:
         for d in docs:
             self.insert_one(d)
 
-    def _apply_update(self, d, update):
+    def _apply_update(self, d, update, is_insert=False):
         if "$set" in update:
             d.update(update["$set"])
+        if is_insert and "$setOnInsert" in update:
+            d.update(update["$setOnInsert"])
         if "$addToSet" in update:
             for field, val in update["$addToSet"].items():
                 arr = d.setdefault(field, [])
                 if isinstance(arr, list) and val not in arr:
                     arr.append(val)
 
-    def update_one(self, filt, update):
+    def update_one(self, filt, update, upsert=False):
         for d in self.docs:
             if _match_filter(d, filt):
-                self._apply_update(d, update)
+                self._apply_update(d, update, is_insert=False)
                 return _UpdateResult(1)
+        if upsert:
+            new_doc = {k: v for k, v in (filt or {}).items() if not str(k).startswith("$") and not isinstance(v, dict)}
+            new_doc.setdefault("_id", ObjectId())
+            self._apply_update(new_doc, update, is_insert=True)
+            self.docs.append(new_doc)
+            return _UpdateResult(1)
         return _UpdateResult(0)
 
     def update_many(self, filt, update):
         cnt = 0
         for d in self.docs:
             if _match_filter(d, filt):
-                self._apply_update(d, update)
+                self._apply_update(d, update, is_insert=False)
                 cnt += 1
         return _UpdateResult(cnt)
 
@@ -296,6 +304,9 @@ class _MockDB:
         self.comment_reactions = _MockCollection()
         self.follow_requests = _MockCollection()
         self.reports = _MockCollection()
+        self.post_impressions = _MockCollection()
+        self.profile_visits = _MockCollection()
+        self.daily_analytics = _MockCollection()
 
 
 def run_tests(use_mock_db=False):

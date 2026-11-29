@@ -121,6 +121,13 @@ def init_indexes():
         db.comment_reactions.create_index([("target_id", 1), ("reaction_type", 1)])
         db.comment_reactions.create_index([("post_id", 1), ("target_id", 1)])
         db.comment_reactions.create_index([("username", 1), ("created_at", -1)])
+        # 33. Index untuk Post Impressions, Profile Visits & Daily Analytics Snapshots
+        db.post_impressions.create_index([("dedup_key", 1)], unique=True)
+        db.post_impressions.create_index([("post_id", 1), ("created_at", -1)])
+        db.post_impressions.create_index([("post_author", 1), ("created_at", -1)])
+        db.profile_visits.create_index([("dedup_key", 1)], unique=True)
+        db.profile_visits.create_index([("profile_user_id", 1), ("created_at", -1)])
+        db.daily_analytics.create_index([("user_id", 1), ("date", -1)], unique=True)
     except Exception as e:
         print(f"Warning saat inisialisasi index MongoDB: {e}")
 

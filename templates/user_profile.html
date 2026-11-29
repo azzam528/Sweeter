@@ -193,6 +193,11 @@
             <span id="nav-dm-unread-badge"
               class="hidden bg-primary-container text-on-primary text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
           </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/analytics">
+            <span class="material-symbols-outlined text-[22px]">analytics</span>
+            <span class="font-label-md text-label-md">Analytics</span>
+          </a>
           <a aria-current="page"
             class="flex items-center gap-space-md px-space-md py-space-sm rounded-full transition-all {% if status %}bg-secondary-container text-on-secondary-container font-semibold{% else %}text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface{% endif %} no-underline"
             href="/user/{{ (current_user.username if current_user else user_info.username) | e }}">
@@ -592,6 +597,11 @@
       {% if not is_blocked_by_me and not is_blocking_me %}
       // Load this user's posts (filtered by username)
       get_posts('{{ user_info.username | e }}');
+      {% if not status %}
+      if (typeof track_profile_visit === 'function') {
+        track_profile_visit('{{ user_info.username | e }}');
+      }
+      {% endif %}
       {% endif %}
 
       // Share profile button

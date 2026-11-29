@@ -1296,18 +1296,19 @@ def update_like():
             'username' : user_info.get('username'),
             'type' : type_receive,
         }
+        now_rx = datetime.now(timezone.utc).isoformat()
         if action_receive == 'like':
-            db.likes.insert_one(doc)
+            db.likes.insert_one({**doc, 'created_at': now_rx})
         else:
             db.likes.delete_one(doc) 
             
         if action_receive == 'stars':
-            db.stars.insert_one(doc)
+            db.stars.insert_one({**doc, 'created_at': now_rx})
         else:
             db.stars.delete_one(doc) 
             
         if action_receive == 'thumbs':
-            db.thumbs.insert_one(doc)
+            db.thumbs.insert_one({**doc, 'created_at': now_rx})
         else:
             db.thumbs.delete_one(doc) 
 
@@ -4319,6 +4320,8 @@ def delete_post_endpoint(post_id=None):
     db.comments.delete_many({'post_id': target_pid})
     if hasattr(db, 'comment_reactions'):
         db.comment_reactions.delete_many({'post_id': target_pid})
+    if hasattr(db, 'post_impressions'):
+        db.post_impressions.delete_many({'post_id': target_pid})
     db.posts.delete_many({'original_post_id': target_pid, 'post_type': 'repost'})
     cleanup_notifications_for_post(target_pid)
 
@@ -7851,6 +7854,898 @@ def get_comment_reaction_users_api(comment_id):
         'users': users_list,
         'total': len(users_list),
         **summary,
+    }), 200
+
+
+# ==========================================
+# POST & PROFILE ANALYTICS SUBSYSTEM
+# ==========================================
+
+ANALYTICS_VALID_RANGES = {
+    '7d': 7,
+    '30d': 30,
+    '90d': 90,
+    'all': None,
+}
+ANALYTICS_RATE_LIMIT_MAX = int(os.getenv("ANALYTICS_RATE_LIMIT_MAX", "120"))
+ANALYTICS_RATE_LIMIT_WINDOW = int(os.getenv("ANALYTICS_RATE_LIMIT_WINDOW", "60"))
+_analytics_rate_buckets = defaultdict(deque)
+_analytics_rate_lock = threading.Lock()
+_BOT_UA_TOKENS = ("googlebot", "bingbot", "slurp", "duckduckbot", "baiduspider", "yandexbot", "ahrefsbot", "semrushbot")
+
+
+def _check_analytics_rate_limit(username: str) -> bool:
+    """Sliding-window per-user rate limiter untuk melindungi endpoint tracking analitik."""
+    if app.config.get("DISABLE_ANALYTICS_RATE_LIMIT"):
+        return True
+    now_ts = time.monotonic()
+    cutoff = now_ts - ANALYTICS_RATE_LIMIT_WINDOW
+    with _analytics_rate_lock:
+        bucket = _analytics_rate_buckets[username]
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= ANALYTICS_RATE_LIMIT_MAX:
+            return False
+        bucket.append(now_ts)
+    return True
+
+
+def _is_automated_bot_request() -> bool:
+    ua = (request.headers.get("User-Agent") or "").lower()
+    return any(tok in ua for tok in _BOT_UA_TOKENS)
+
+
+def _parse_analytics_range(raw_range: str):
+    """Memvalidasi parameter rentang tanggal ('7d', '30d', '90d', 'all') dan menghitung cutoff UTC."""
+    key = (raw_range or '30d').strip().lower()
+    if key not in ANALYTICS_VALID_RANGES:
+        raise ValueError("Rentang tanggal tidak valid. Pilih: 7d, 30d, 90d, atau all.")
+    days = ANALYTICS_VALID_RANGES[key]
+    cutoff_iso = None
+    if days is not None:
+        cutoff_dt = (datetime.now(timezone.utc) - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff_iso = cutoff_dt.isoformat()
+    return key, days, cutoff_iso
+
+
+def _utc_day_str(dt_val=None) -> str:
+    dt_obj = dt_val or datetime.now(timezone.utc)
+    if dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+    return dt_obj.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _extract_utc_day(iso_str: str):
+    dt = _parse_iso_dt(iso_str)
+    if not dt:
+        return None
+    return _utc_day_str(dt)
+
+
+def _date_in_cutoff(iso_str: str, cutoff_iso: str) -> bool:
+    if not cutoff_iso:
+        return True
+    dt = _parse_iso_dt(iso_str)
+    cutoff_dt = _parse_iso_dt(cutoff_iso)
+    if not dt or not cutoff_dt:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if cutoff_dt.tzinfo is None:
+        cutoff_dt = cutoff_dt.replace(tzinfo=timezone.utc)
+    return dt >= cutoff_dt
+
+
+def _build_date_axis(days: int = None, observed_dates=None) -> list:
+    """Membangun daftar tanggal UTC harian [YYYY-MM-DD, ...] secara konsisten."""
+    today = datetime.now(timezone.utc).date()
+    if days is not None:
+        start = today - timedelta(days=max(0, days - 1))
+        return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
+
+    valid_days = sorted({d for d in (observed_dates or []) if d and len(d) == 10})
+    if not valid_days:
+        start = today - timedelta(days=6)
+        return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+    try:
+        start = datetime.strptime(valid_days[0], "%Y-%m-%d").date()
+        span = min(max(1, (today - start).days + 1), 180)
+        start = today - timedelta(days=span - 1)
+        return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(span)]
+    except ValueError:
+        return [today.strftime("%Y-%m-%d")]
+
+
+def _batch_post_analytics_metrics(post_ids: list, cutoff_iso: str = None) -> dict:
+    """
+    Mengumpulkan metrik interaksi & tayangan untuk sekumpulan post_id secara batch (tanpa N+1 query).
+    Membedakan metrik seumur hidup ('lifetime') dan aktivitas ber-timestamp pada rentang waktu ('period').
+    """
+    clean_ids = [str(pid) for pid in (post_ids or []) if pid]
+    metrics = {
+        pid: {
+            'lifetime': {
+                'impressions': 0,
+                'unique_viewers': 0,
+                'likes': 0,
+                'stars': 0,
+                'thumbs': 0,
+                'total_reactions': 0,
+                'comments': 0,
+                'reposts': 0,
+                'quotes': 0,
+                'bookmarks': 0,
+                'total_engagement': 0,
+            },
+            'period': {
+                'impressions': 0,
+                'unique_viewers': 0,
+                'likes': 0,
+                'stars': 0,
+                'thumbs': 0,
+                'total_reactions': 0,
+                'comments': 0,
+                'reposts': 0,
+                'quotes': 0,
+                'bookmarks': 0,
+                'total_engagement': 0,
+                'legacy_untimestamped_reactions': 0,
+            },
+        }
+        for pid in clean_ids
+    }
+    if not clean_ids:
+        return metrics
+
+    unique_viewers_life = defaultdict(set)
+    unique_viewers_period = defaultdict(set)
+
+    # 1. Post Impressions
+    if hasattr(db, 'post_impressions'):
+        for imp in db.post_impressions.find({'post_id': {'$in': clean_ids}}):
+            pid = str(imp.get('post_id', ''))
+            if pid not in metrics:
+                continue
+            metrics[pid]['lifetime']['impressions'] += 1
+            if imp.get('viewer_key'):
+                unique_viewers_life[pid].add(imp['viewer_key'])
+            if _date_in_cutoff(imp.get('created_at', ''), cutoff_iso):
+                metrics[pid]['period']['impressions'] += 1
+                if imp.get('viewer_key'):
+                    unique_viewers_period[pid].add(imp['viewer_key'])
+
+    # 2. Reactions (likes / stars / thumbs) — bedakan yang bertimestamp & historis tanpa created_at
+    for coll_name, field_key in (('likes', 'likes'), ('stars', 'stars'), ('thumbs', 'thumbs')):
+        coll = getattr(db, coll_name, None)
+        if coll is None:
+            continue
+        for r in coll.find({'post_id': {'$in': clean_ids}}):
+            pid = str(r.get('post_id', ''))
+            if pid not in metrics:
+                continue
+            metrics[pid]['lifetime'][field_key] += 1
+            created = r.get('created_at')
+            if cutoff_iso is None:
+                metrics[pid]['period'][field_key] += 1
+            elif created:
+                if _date_in_cutoff(created, cutoff_iso):
+                    metrics[pid]['period'][field_key] += 1
+            else:
+                metrics[pid]['period']['legacy_untimestamped_reactions'] += 1
+
+    # 3. Comments (termasuk reply pada post terkait)
+    for c in db.comments.find({'post_id': {'$in': clean_ids}}):
+        pid = str(c.get('post_id', ''))
+        if pid not in metrics:
+            continue
+        metrics[pid]['lifetime']['comments'] += 1
+        if _date_in_cutoff(c.get('created_at', ''), cutoff_iso):
+            metrics[pid]['period']['comments'] += 1
+
+    # 4. Reposts & Quotes terhadap post_ids
+    for sp in db.posts.find({'original_post_id': {'$in': clean_ids}}):
+        opid = str(sp.get('original_post_id', ''))
+        if opid not in metrics:
+            continue
+        ptype = sp.get('post_type')
+        if ptype == 'repost':
+            metrics[opid]['lifetime']['reposts'] += 1
+            if _date_in_cutoff(sp.get('date', ''), cutoff_iso):
+                metrics[opid]['period']['reposts'] += 1
+        elif ptype == 'quote':
+            metrics[opid]['lifetime']['quotes'] += 1
+            if _date_in_cutoff(sp.get('date', ''), cutoff_iso):
+                metrics[opid]['period']['quotes'] += 1
+
+    # 5. Bookmarks
+    for bm in db.bookmarks.find({'post_id': {'$in': clean_ids}}):
+        pid = str(bm.get('post_id', ''))
+        if pid not in metrics:
+            continue
+        metrics[pid]['lifetime']['bookmarks'] += 1
+        if _date_in_cutoff(bm.get('created_at', ''), cutoff_iso):
+            metrics[pid]['period']['bookmarks'] += 1
+
+    # Hitung agregasi total_reactions, total_engagement, unique_viewers & engagement_rate
+    for pid, data in metrics.items():
+        data['lifetime']['unique_viewers'] = len(unique_viewers_life[pid])
+        data['period']['unique_viewers'] = len(unique_viewers_period[pid])
+
+        for scope in ('lifetime', 'period'):
+            sc = data[scope]
+            sc['total_reactions'] = sc['likes'] + sc['stars'] + sc['thumbs']
+            sc['total_engagement'] = sc['total_reactions'] + sc['comments'] + sc['reposts'] + sc['quotes'] + sc['bookmarks']
+            impr = sc['impressions']
+            if impr > 0:
+                sc['engagement_rate'] = round((sc['total_engagement'] / impr) * 100.0, 2)
+                sc['engagement_rate_available'] = True
+            else:
+                sc['engagement_rate'] = None
+                sc['engagement_rate_available'] = False
+
+    return metrics
+
+
+def _upsert_daily_analytics_snapshot(username: str):
+    """
+    Menyimpan atau memperbarui snapshot analitik harian hari ini (UTC) secara idempotent.
+    Aman dijalankan pada multi-worker Gunicorn tanpa scheduler in-memory yang rapuh.
+    """
+    if not username or not hasattr(db, 'daily_analytics'):
+        return None
+    today_utc = _utc_day_str()
+    today_start = f"{today_utc}T00:00:00"
+
+    followers_cnt = db.follows.count_documents({'following': username})
+    following_cnt = db.follows.count_documents({'follower': username})
+
+    user_posts = list(db.posts.find({'username': username, 'post_type': {'$ne': 'repost'}}, {'_id': 1, 'date': 1}))
+    post_ids = [str(p['_id']) for p in user_posts]
+    posts_today = sum(1 for p in user_posts if _extract_utc_day(p.get('date', '')) == today_utc)
+
+    impr_today = 0
+    if post_ids and hasattr(db, 'post_impressions'):
+        impr_today = db.post_impressions.count_documents({
+            'post_author': username,
+            'dedup_bucket': today_utc,
+        })
+
+    visits_today = 0
+    if hasattr(db, 'profile_visits'):
+        visits_today = db.profile_visits.count_documents({
+            'profile_user_id': username,
+            'dedup_bucket': today_utc,
+        })
+
+    # Hitung engagement ber-timestamp hari ini
+    eng_today = 0
+    if post_ids:
+        batch = _batch_post_analytics_metrics(post_ids, cutoff_iso=today_start)
+        eng_today = sum(v['period']['total_engagement'] for v in batch.values())
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db.daily_analytics.update_one(
+        {'user_id': username, 'date': today_utc},
+        {'$set': {
+            'followers_count': int(followers_cnt),
+            'following_count': int(following_cnt),
+            'posts_count': int(posts_today),
+            'impressions_count': int(impr_today),
+            'engagement_count': int(eng_today),
+            'profile_visits_count': int(visits_today),
+            'updated_at': now_iso,
+        }},
+        upsert=True,
+    )
+    return today_utc
+
+
+@app.route('/analytics', methods=['GET'])
+def profile_analytics_page():
+    """Halaman Dashboard Profile Analytics untuk pengguna terautentikasi."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'_id': False})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    _upsert_daily_analytics_snapshot(current_username)
+    return render_template('analytics.html', user_info=user_info, current_user=user_info)
+
+
+@app.route('/analytics/posts/<post_id>', methods=['GET'])
+def post_analytics_page(post_id):
+    """Halaman detail analitik untuk satu postingan milik pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'_id': False})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    if not post_id or not ObjectId.is_valid(post_id):
+        return render_template('404.html', username=post_id, current_user=user_info), 404
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return render_template('404.html', username=post_id, current_user=user_info), 404
+
+    if post_doc.get('username') != current_username:
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki izin melihat analitik postingan pengguna lain.'}), 403
+
+    return render_template(
+        'post_analytics.html',
+        user_info=user_info,
+        current_user=user_info,
+        post_id=post_id,
+    )
+
+
+@app.route('/api/analytics/impressions', methods=['POST'])
+def track_post_impressions_api():
+    """
+    Mencatat tayangan (impressions) postingan dari viewport pengguna terautentikasi.
+    - Deduplikasi 1 tayangan per post per viewer per hari UTC (24 jam).
+    - Mengecualikan tayangan oleh pemilik postingan sendiri.
+    - Menghormati batasan akses komunitas privat, akun privat, dan blokir.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    if _is_automated_bot_request():
+        return jsonify({'result': 'success', 'recorded': 0, 'deduplicated': 0, 'skipped': 0}), 200
+
+    viewer = payload.get('id')
+    if not _check_analytics_rate_limit(viewer):
+        return jsonify({'result': 'fail', 'msg': 'Terlalu banyak permintaan tracking.'}), 429
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    if json_body is not None:
+        raw_ids = json_body.get('post_ids')
+        if raw_ids is None and json_body.get('post_id'):
+            raw_ids = [json_body.get('post_id')]
+    else:
+        raw_single = request.form.get('post_id')
+        raw_ids = [raw_single] if raw_single else request.form.getlist('post_ids')
+
+    if not isinstance(raw_ids, list) or len(raw_ids) == 0:
+        return jsonify({'result': 'fail', 'msg': 'Daftar post_ids wajib diisi.'}), 400
+    if len(raw_ids) > 50:
+        return jsonify({'result': 'fail', 'msg': 'Maksimal 50 post_ids per permintaan tracking.'}), 400
+
+    valid_oids = []
+    seen_str = set()
+    for item in raw_ids:
+        pid_str = str(item or '').strip()
+        if pid_str and pid_str not in seen_str and ObjectId.is_valid(pid_str):
+            seen_str.add(pid_str)
+            valid_oids.append(ObjectId(pid_str))
+
+    if not valid_oids:
+        return jsonify({'result': 'fail', 'msg': 'Tidak ada post_id valid untuk dicatat.'}), 400
+
+    posts_map = {str(p['_id']): p for p in db.posts.find({'_id': {'$in': valid_oids}})}
+    today_utc = _utc_day_str()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    viewer_key = f"u:{viewer}"
+
+    recorded = 0
+    deduplicated = 0
+    skipped = 0
+    touched_authors = set()
+
+    for oid in valid_oids:
+        pid = str(oid)
+        post_doc = posts_map.get(pid)
+        if not post_doc:
+            skipped += 1
+            continue
+
+        author = post_doc.get('username')
+        if not author or author == viewer:
+            skipped += 1
+            continue
+
+        if has_block_relation(viewer, author) or not _user_can_access_post(post_doc, viewer):
+            skipped += 1
+            continue
+
+        dedup_key = f"{pid}::{viewer_key}::{today_utc}"
+        if db.post_impressions.find_one({'dedup_key': dedup_key}):
+            deduplicated += 1
+            continue
+
+        doc = {
+            'post_id': pid,
+            'post_author': author,
+            'viewer_key': viewer_key,
+            'dedup_bucket': today_utc,
+            'dedup_key': dedup_key,
+            'created_at': now_iso,
+        }
+        try:
+            db.post_impressions.insert_one(doc)
+            recorded += 1
+            touched_authors.add(author)
+        except DuplicateKeyError:
+            deduplicated += 1
+
+    for author in touched_authors:
+        _upsert_daily_analytics_snapshot(author)
+
+    return jsonify({
+        'result': 'success',
+        'recorded': recorded,
+        'deduplicated': deduplicated,
+        'skipped': skipped,
+    }), 200
+
+
+@app.route('/api/analytics/profile-visits', methods=['POST'])
+def track_profile_visit_api():
+    """
+    Mencatat kunjungan ke halaman profil pengguna lain.
+    - Mengecualikan kunjungan pemilik profil sendiri.
+    - Deduplikasi 1 kunjungan per visitor per profil per hari UTC (24 jam).
+    - Menegakkan blokir & aturan visibilitas akun privat.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    if _is_automated_bot_request():
+        return jsonify({'result': 'success', 'recorded': False, 'reason': 'bot_ignored'}), 200
+
+    visitor = payload.get('id')
+    if not _check_analytics_rate_limit(visitor):
+        return jsonify({'result': 'fail', 'msg': 'Terlalu banyak permintaan tracking.'}), 429
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_target = (
+        (json_body.get('username') or json_body.get('profile_username'))
+        if json_body is not None else
+        (request.form.get('username') or request.form.get('profile_username'))
+    )
+    target_username = str(raw_target or '').strip().lstrip('@')
+    if not target_username:
+        return jsonify({'result': 'fail', 'msg': 'Username profil wajib diisi.'}), 400
+
+    target_user = db.users.find_one({'username': target_username}, {'username': 1, 'is_private': 1, 'is_deactivated': 1})
+    if not target_user:
+        return jsonify({'result': 'fail', 'msg': 'Profil pengguna tidak ditemukan.'}), 404
+
+    if target_username == visitor:
+        return jsonify({'result': 'success', 'recorded': False, 'deduplicated': False, 'reason': 'self_visit'}), 200
+
+    if has_block_relation(visitor, target_username) or not can_view_user_content(visitor, target_username):
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki akses ke profil ini.'}), 403
+
+    today_utc = _utc_day_str()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    visitor_key = f"u:{visitor}"
+    dedup_key = f"{target_username}::{visitor_key}::{today_utc}"
+
+    if db.profile_visits.find_one({'dedup_key': dedup_key}):
+        return jsonify({'result': 'success', 'recorded': False, 'deduplicated': True}), 200
+
+    doc = {
+        'profile_user_id': target_username,
+        'visitor_key': visitor_key,
+        'dedup_bucket': today_utc,
+        'dedup_key': dedup_key,
+        'created_at': now_iso,
+    }
+    try:
+        db.profile_visits.insert_one(doc)
+        _upsert_daily_analytics_snapshot(target_username)
+        return jsonify({'result': 'success', 'recorded': True, 'deduplicated': False}), 201
+    except DuplicateKeyError:
+        return jsonify({'result': 'success', 'recorded': False, 'deduplicated': True}), 200
+
+
+@app.route('/api/analytics/posts/<post_id>', methods=['GET'])
+def get_post_analytics_api(post_id):
+    """
+    Mengembalikan analitik privat lengkap untuk satu postingan milik pengguna aktif:
+    overview seumur hidup vs rentang terpilih, breakdown interaksi, engagement rate,
+    serta tren performa harian dari data aktual (tanpa data palsu).
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+
+    if post_doc.get('username') != current_username:
+        return jsonify({'result': 'fail', 'msg': 'You do not have permission to view analytics for this post'}), 403
+
+    try:
+        range_key, days, cutoff_iso = _parse_analytics_range(request.args.get('range', '30d'))
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    pid = str(post_doc['_id'])
+    metrics_map = _batch_post_analytics_metrics([pid], cutoff_iso=cutoff_iso)
+    m = metrics_map[pid]
+
+    # Bangun deret performa harian dari event aktual bertimestamp
+    daily_buckets = defaultdict(lambda: {'impressions': 0, 'engagement': 0, 'comments': 0, 'reposts': 0, 'quotes': 0, 'bookmarks': 0, 'reactions': 0})
+    observed_days = []
+    pub_day = _extract_utc_day(post_doc.get('date', ''))
+    if pub_day:
+        observed_days.append(pub_day)
+
+    if hasattr(db, 'post_impressions'):
+        for imp in db.post_impressions.find({'post_id': pid}):
+            if _date_in_cutoff(imp.get('created_at', ''), cutoff_iso):
+                d = _extract_utc_day(imp.get('created_at', ''))
+                if d:
+                    observed_days.append(d)
+                    daily_buckets[d]['impressions'] += 1
+
+    for c in db.comments.find({'post_id': pid}):
+        if _date_in_cutoff(c.get('created_at', ''), cutoff_iso):
+            d = _extract_utc_day(c.get('created_at', ''))
+            if d:
+                observed_days.append(d)
+                daily_buckets[d]['comments'] += 1
+                daily_buckets[d]['engagement'] += 1
+
+    for sp in db.posts.find({'original_post_id': pid}):
+        if _date_in_cutoff(sp.get('date', ''), cutoff_iso):
+            d = _extract_utc_day(sp.get('date', ''))
+            if d:
+                observed_days.append(d)
+                if sp.get('post_type') == 'repost':
+                    daily_buckets[d]['reposts'] += 1
+                    daily_buckets[d]['engagement'] += 1
+                elif sp.get('post_type') == 'quote':
+                    daily_buckets[d]['quotes'] += 1
+                    daily_buckets[d]['engagement'] += 1
+
+    for bm in db.bookmarks.find({'post_id': pid}):
+        if _date_in_cutoff(bm.get('created_at', ''), cutoff_iso):
+            d = _extract_utc_day(bm.get('created_at', ''))
+            if d:
+                observed_days.append(d)
+                daily_buckets[d]['bookmarks'] += 1
+                daily_buckets[d]['engagement'] += 1
+
+    for coll_name in ('likes', 'stars', 'thumbs'):
+        coll = getattr(db, coll_name, None)
+        if coll is None:
+            continue
+        for r in coll.find({'post_id': pid}):
+            created = r.get('created_at')
+            if created and _date_in_cutoff(created, cutoff_iso):
+                d = _extract_utc_day(created)
+                if d:
+                    observed_days.append(d)
+                    daily_buckets[d]['reactions'] += 1
+                    daily_buckets[d]['engagement'] += 1
+
+    axis = _build_date_axis(days=days, observed_dates=observed_days)
+    performance_series = [{'date': d, **daily_buckets[d]} for d in axis]
+
+    return jsonify({
+        'result': 'success',
+        'range': range_key,
+        'post': {
+            '_id': pid,
+            'comment': post_doc.get('comment', ''),
+            'date': post_doc.get('date', ''),
+            'post_type': post_doc.get('post_type', 'original'),
+            'images': post_doc.get('images') if isinstance(post_doc.get('images'), list) else [],
+            'community_slug': post_doc.get('community_slug'),
+            'community_name': post_doc.get('community_name'),
+        },
+        'lifetime': m['lifetime'],
+        'period': m['period'],
+        'engagement_formula': '(Total Reactions [Likes + Stars + Thumbs] + Comments + Reposts + Quotes + Bookmarks) / Impressions * 100%',
+        'performance_series': performance_series,
+        'tracking_notes': {
+            'impressions_dedup_window': '24h_utc_per_authenticated_viewer',
+            'legacy_untimestamped_reactions': m['period']['legacy_untimestamped_reactions'],
+            'no_fabricated_history': True,
+        },
+    }), 200
+
+
+@app.route('/api/analytics/profile', methods=['GET'])
+def get_profile_analytics_api():
+    """Mengembalikan ringkasan Profile Analytics (overview lifetime & aktivitas rentang terpilih)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    try:
+        range_key, _days, cutoff_iso = _parse_analytics_range(request.args.get('range', '30d'))
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    _upsert_daily_analytics_snapshot(current_username)
+
+    total_followers = db.follows.count_documents({'following': current_username})
+    total_following = db.follows.count_documents({'follower': current_username})
+
+    user_posts = list(db.posts.find({'username': current_username, 'post_type': {'$ne': 'repost'}}, {'_id': 1, 'date': 1}))
+    post_ids = [str(p['_id']) for p in user_posts]
+    posts_in_period = sum(1 for p in user_posts if _date_in_cutoff(p.get('date', ''), cutoff_iso))
+
+    # Followers baru pada periode (berdasarkan db.follows.created_at)
+    new_followers_period = 0
+    for f in db.follows.find({'following': current_username}):
+        if cutoff_iso is None or _date_in_cutoff(f.get('created_at', ''), cutoff_iso):
+            new_followers_period += 1
+
+    # Profile visits (lifetime & period)
+    visits_lifetime = 0
+    visits_period = 0
+    if hasattr(db, 'profile_visits'):
+        for v in db.profile_visits.find({'profile_user_id': current_username}):
+            visits_lifetime += 1
+            if _date_in_cutoff(v.get('created_at', ''), cutoff_iso):
+                visits_period += 1
+
+    batch = _batch_post_analytics_metrics(post_ids, cutoff_iso=cutoff_iso)
+
+    def _agg_scope(scope_name: str) -> dict:
+        keys = ('impressions', 'likes', 'stars', 'thumbs', 'total_reactions', 'comments', 'reposts', 'quotes', 'bookmarks', 'total_engagement')
+        out = {k: sum(item[scope_name][k] for item in batch.values()) for k in keys}
+        impr = out['impressions']
+        out['engagement_rate'] = round((out['total_engagement'] / impr) * 100.0, 2) if impr > 0 else None
+        out['engagement_rate_available'] = impr > 0
+        if scope_name == 'period':
+            out['legacy_untimestamped_reactions'] = sum(item['period']['legacy_untimestamped_reactions'] for item in batch.values())
+        return out
+
+    lifetime_agg = _agg_scope('lifetime')
+    period_agg = _agg_scope('period')
+
+    return jsonify({
+        'result': 'success',
+        'range': range_key,
+        'overview_lifetime': {
+            'total_followers': int(total_followers),
+            'total_following': int(total_following),
+            'total_posts': len(user_posts),
+            'total_profile_visits': visits_lifetime,
+            'total_impressions': lifetime_agg['impressions'],
+            'total_likes_received': lifetime_agg['likes'],
+            'total_stars_received': lifetime_agg['stars'],
+            'total_thumbs_received': lifetime_agg['thumbs'],
+            'total_reactions_received': lifetime_agg['total_reactions'],
+            'total_comments_received': lifetime_agg['comments'],
+            'total_reposts_received': lifetime_agg['reposts'],
+            'total_quotes_received': lifetime_agg['quotes'],
+            'total_bookmarks_received': lifetime_agg['bookmarks'],
+            'total_engagement': lifetime_agg['total_engagement'],
+            'engagement_rate': lifetime_agg['engagement_rate'],
+            'engagement_rate_available': lifetime_agg['engagement_rate_available'],
+        },
+        'period_summary': {
+            'new_followers': new_followers_period,
+            'posts_published': posts_in_period,
+            'profile_visits': visits_period,
+            'impressions': period_agg['impressions'],
+            'likes_received': period_agg['likes'],
+            'stars_received': period_agg['stars'],
+            'thumbs_received': period_agg['thumbs'],
+            'reactions_received': period_agg['total_reactions'],
+            'comments_received': period_agg['comments'],
+            'reposts_received': period_agg['reposts'],
+            'quotes_received': period_agg['quotes'],
+            'bookmarks_received': period_agg['bookmarks'],
+            'total_engagement': period_agg['total_engagement'],
+            'engagement_rate': period_agg['engagement_rate'],
+            'engagement_rate_available': period_agg['engagement_rate_available'],
+        },
+        'engagement_formula': '(Total Reactions [Likes + Stars + Thumbs] + Comments + Reposts + Quotes + Bookmarks) / Impressions * 100%',
+        'tracking_notes': {
+            'legacy_untimestamped_reactions': period_agg['legacy_untimestamped_reactions'],
+            'follower_history_note': 'Jumlah follower historis hanya direkam mulai hari snapshot harian dibuat; pengikut baru pada rentang dihitung dari relasi follow aktif.',
+            'no_fabricated_history': True,
+        },
+    }), 200
+
+
+@app.route('/api/analytics/profile/growth', methods=['GET'])
+def get_profile_growth_api():
+    """Mengembalikan deret tren pertumbuhan akun harian tanpa mengarang histori sebelum snapshot."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    try:
+        range_key, days, cutoff_iso = _parse_analytics_range(request.args.get('range', '30d'))
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    _upsert_daily_analytics_snapshot(current_username)
+
+    user_posts = list(db.posts.find({'username': current_username, 'post_type': {'$ne': 'repost'}}, {'_id': 1, 'date': 1}))
+    post_ids = [str(p['_id']) for p in user_posts]
+
+    buckets = defaultdict(lambda: {
+        'posts_published': 0,
+        'impressions': 0,
+        'engagement': 0,
+        'profile_visits': 0,
+        'new_followers': 0,
+        'followers_snapshot': None,
+    })
+    observed = []
+
+    for p in user_posts:
+        if _date_in_cutoff(p.get('date', ''), cutoff_iso):
+            d = _extract_utc_day(p.get('date', ''))
+            if d:
+                observed.append(d)
+                buckets[d]['posts_published'] += 1
+
+    for f in db.follows.find({'following': current_username}):
+        created = f.get('created_at')
+        if created and _date_in_cutoff(created, cutoff_iso):
+            d = _extract_utc_day(created)
+            if d:
+                observed.append(d)
+                buckets[d]['new_followers'] += 1
+
+    if hasattr(db, 'profile_visits'):
+        for v in db.profile_visits.find({'profile_user_id': current_username}):
+            if _date_in_cutoff(v.get('created_at', ''), cutoff_iso):
+                d = _extract_utc_day(v.get('created_at', ''))
+                if d:
+                    observed.append(d)
+                    buckets[d]['profile_visits'] += 1
+
+    if post_ids:
+        if hasattr(db, 'post_impressions'):
+            for imp in db.post_impressions.find({'post_id': {'$in': post_ids}}):
+                if _date_in_cutoff(imp.get('created_at', ''), cutoff_iso):
+                    d = _extract_utc_day(imp.get('created_at', ''))
+                    if d:
+                        observed.append(d)
+                        buckets[d]['impressions'] += 1
+        for c in db.comments.find({'post_id': {'$in': post_ids}}):
+            if _date_in_cutoff(c.get('created_at', ''), cutoff_iso):
+                d = _extract_utc_day(c.get('created_at', ''))
+                if d:
+                    observed.append(d)
+                    buckets[d]['engagement'] += 1
+        for sp in db.posts.find({'original_post_id': {'$in': post_ids}}):
+            if _date_in_cutoff(sp.get('date', ''), cutoff_iso) and sp.get('post_type') in ('repost', 'quote'):
+                d = _extract_utc_day(sp.get('date', ''))
+                if d:
+                    observed.append(d)
+                    buckets[d]['engagement'] += 1
+        for bm in db.bookmarks.find({'post_id': {'$in': post_ids}}):
+            if _date_in_cutoff(bm.get('created_at', ''), cutoff_iso):
+                d = _extract_utc_day(bm.get('created_at', ''))
+                if d:
+                    observed.append(d)
+                    buckets[d]['engagement'] += 1
+        for coll_name in ('likes', 'stars', 'thumbs'):
+            coll = getattr(db, coll_name, None)
+            if coll is None:
+                continue
+            for r in coll.find({'post_id': {'$in': post_ids}}):
+                created = r.get('created_at')
+                if created and _date_in_cutoff(created, cutoff_iso):
+                    d = _extract_utc_day(created)
+                    if d:
+                        observed.append(d)
+                        buckets[d]['engagement'] += 1
+
+    if hasattr(db, 'daily_analytics'):
+        for snap in db.daily_analytics.find({'user_id': current_username}):
+            sdate = snap.get('date')
+            if sdate:
+                observed.append(sdate)
+                buckets[sdate]['followers_snapshot'] = snap.get('followers_count')
+
+    axis = _build_date_axis(days=days, observed_dates=observed)
+    series = [{'date': d, **buckets[d]} for d in axis]
+
+    return jsonify({
+        'result': 'success',
+        'range': range_key,
+        'series': series,
+    }), 200
+
+
+@app.route('/api/analytics/profile/top-posts', methods=['GET'])
+def get_profile_top_posts_api():
+    """Mengembalikan daftar postingan terbaik milik user terurut berdasarkan metrik tertentu dan ber-pagination."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    try:
+        range_key, _days, cutoff_iso = _parse_analytics_range(request.args.get('range', '30d'))
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    sort_by = (request.args.get('sort') or 'engagement').strip().lower()
+    if sort_by not in ('engagement', 'impressions', 'likes', 'comments'):
+        sort_by = 'engagement'
+
+    try:
+        page = max(1, int(request.args.get('page', '1')))
+        limit = max(1, min(int(request.args.get('limit', '10')), 20))
+    except ValueError:
+        return jsonify({'result': 'fail', 'msg': 'Invalid pagination parameters'}), 400
+
+    user_posts = list(db.posts.find({'username': current_username, 'post_type': {'$ne': 'repost'}}))
+    if cutoff_iso:
+        # Filter postingan dalam rentang atau aktivitas pada rentang; jika range='all' tampilkan semua
+        pass
+    post_ids = [str(p['_id']) for p in user_posts]
+    metrics_map = _batch_post_analytics_metrics(post_ids, cutoff_iso=cutoff_iso)
+
+    enriched = []
+    scope = 'lifetime' if range_key == 'all' else 'period'
+    for p in user_posts:
+        pid = str(p['_id'])
+        m = metrics_map[pid][scope]
+        life = metrics_map[pid]['lifetime']
+        enriched.append({
+            '_id': pid,
+            'comment': p.get('comment', ''),
+            'date': p.get('date', ''),
+            'images_count': len(p.get('images') or []),
+            'impressions': m['impressions'],
+            'likes': m['likes'],
+            'comments': m['comments'],
+            'reposts': m['reposts'],
+            'quotes': m['quotes'],
+            'bookmarks': m['bookmarks'],
+            'total_reactions': m['total_reactions'],
+            'total_engagement': m['total_engagement'],
+            'engagement_rate': m['engagement_rate'],
+            'engagement_rate_available': m['engagement_rate_available'],
+            'lifetime_impressions': life['impressions'],
+            'lifetime_engagement': life['total_engagement'],
+        })
+
+    sort_field_map = {
+        'impressions': 'impressions',
+        'engagement': 'total_engagement',
+        'likes': 'likes',
+        'comments': 'comments',
+    }
+    sf = sort_field_map[sort_by]
+    enriched.sort(key=lambda x: (x[sf], x['total_engagement'], x['date']), reverse=True)
+
+    total_posts = len(enriched)
+    start = (page - 1) * limit
+    end = start + limit
+    sliced = enriched[start:end]
+
+    return jsonify({
+        'result': 'success',
+        'range': range_key,
+        'sort': sort_by,
+        'page': page,
+        'limit': limit,
+        'total_posts': total_posts,
+        'has_more': end < total_posts,
+        'posts': sliced,
     }), 200
 
 

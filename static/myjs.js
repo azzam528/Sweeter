@@ -400,6 +400,9 @@ function render_post_card(post, isStitch) {
       if (is_mine) {
         owner_actions = `
         <div class="flex items-center gap-space-xs text-on-surface-variant">
+          <a href="/analytics/posts/${encodeURIComponent(post['_id'])}" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-primary no-underline flex items-center" title="Post Analytics">
+            <span class="material-symbols-outlined text-[18px]">bar_chart</span>
+          </a>
           <button type="button" onclick="open_edit_post('${post['_id']}')" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-on-surface border-0 bg-transparent cursor-pointer" title="Edit Post">
             <span class="material-symbols-outlined text-[18px]">edit</span>
           </button>
@@ -418,7 +421,7 @@ function render_post_card(post, isStitch) {
     }
 
     return `
-    <article class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm transition-all hover:shadow-md mb-space-md" id="${post['_id']}">
+    <article class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm transition-all hover:shadow-md mb-space-md" id="${post['_id']}" data-post-analytics-id="${escapeHtml(target_post_id)}">
       ${repost_banner_stitch}
       <!-- Post Header -->
       <div class="flex items-center justify-between mb-space-sm">
@@ -560,6 +563,7 @@ function render_post_card(post, isStitch) {
       if (is_mine) {
         owner_actions_bulma = `
         <div class="media-right">
+          <a href="/analytics/posts/${encodeURIComponent(post['_id'])}" class="button is-small is-white" title="Post Analytics"><i class="fa fa-bar-chart"></i></a>
           <button type="button" class="button is-small is-white" onclick="open_edit_post('${post['_id']}')" title="Edit"><i class="fa fa-pencil"></i></button>
           <button type="button" class="button is-small is-white has-text-danger" onclick="delete_post('${post['_id']}')" title="Hapus"><i class="fa fa-trash"></i></button>
         </div>`;
@@ -572,7 +576,7 @@ function render_post_card(post, isStitch) {
     }
 
     return `
-    <div class="box" id="${post['_id']}">
+    <div class="box" id="${post['_id']}" data-post-analytics-id="${escapeHtml(target_post_id)}">
       ${repost_banner_bulma}
       <article class="media">
         <div class="media-left">
@@ -5423,4 +5427,386 @@ function poll_dm_updates() {
       }
     });
   }
+}
+
+// ==========================================
+// POST & PROFILE ANALYTICS + IMPRESSION TRACKER
+// ==========================================
+
+window._sentImpressionPostIds = window._sentImpressionPostIds || new Set();
+window._queuedImpressionPostIds = window._queuedImpressionPostIds || new Set();
+window._impressionDwellTimers = window._impressionDwellTimers || {};
+window._impressionFlushTimer = null;
+window._postImpressionObserver = null;
+
+function flush_post_impressions() {
+  const ids = Array.from(window._queuedImpressionPostIds || []);
+  if (!ids.length) return;
+  window._queuedImpressionPostIds.clear();
+
+  // Kirim dalam chunk max 50 tanpa memblokir UI
+  for (let i = 0; i < ids.length; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    $.ajax({
+      type: 'POST',
+      url: '/api/analytics/impressions',
+      contentType: 'application/json',
+      data: JSON.stringify({ post_ids: chunk })
+    });
+  }
+}
+
+function queue_post_impression(postId) {
+  if (!postId || window._sentImpressionPostIds.has(postId)) return;
+  window._sentImpressionPostIds.add(postId);
+  window._queuedImpressionPostIds.add(postId);
+  clearTimeout(window._impressionFlushTimer);
+  window._impressionFlushTimer = setTimeout(flush_post_impressions, 500);
+}
+
+function observe_post_impressions() {
+  if (typeof IntersectionObserver === 'undefined') return;
+  if (!window._postImpressionObserver) {
+    window._postImpressionObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(entry => {
+        const pid = entry.target.getAttribute('data-post-analytics-id');
+        if (!pid) return;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.5 && document.visibilityState !== 'hidden') {
+          if (!window._sentImpressionPostIds.has(pid) && !window._impressionDwellTimers[pid]) {
+            window._impressionDwellTimers[pid] = setTimeout(function () {
+              delete window._impressionDwellTimers[pid];
+              queue_post_impression(pid);
+            }, 600);
+          }
+        } else {
+          if (window._impressionDwellTimers[pid]) {
+            clearTimeout(window._impressionDwellTimers[pid]);
+            delete window._impressionDwellTimers[pid];
+          }
+        }
+      });
+    }, { threshold: 0.5 });
+  }
+
+  document.querySelectorAll('[data-post-analytics-id]').forEach(el => {
+    if (!el.dataset.analyticsObserved) {
+      el.dataset.analyticsObserved = '1';
+      window._postImpressionObserver.observe(el);
+    }
+  });
+}
+
+function init_post_impression_tracker() {
+  observe_post_impressions();
+  if (typeof MutationObserver === 'undefined') return;
+  ['post-box', 'explore-posts-box', 'community-posts-box', 'bookmarks-box'].forEach(containerId => {
+    const container = document.getElementById(containerId);
+    if (container && !container.dataset.analyticsMutObserved) {
+      container.dataset.analyticsMutObserved = '1';
+      const mo = new MutationObserver(function () {
+        observe_post_impressions();
+      });
+      mo.observe(container, { childList: true });
+    }
+  });
+}
+
+$(document).ready(function () {
+  init_post_impression_tracker();
+});
+
+function track_profile_visit(username) {
+  if (!username) return;
+  $.ajax({
+    type: 'POST',
+    url: '/api/analytics/profile-visits',
+    contentType: 'application/json',
+    data: JSON.stringify({ username: username })
+  });
+}
+
+// --- Analytics Dashboards ---
+
+window.analyticsState = {
+  range: '30d',
+  topPage: 1
+};
+
+function _metric_card_html(label, value, subLabel = '') {
+  return `
+    <div class="p-space-md bg-surface-container-lowest rounded-xl shadow-sm border border-outline-variant/25">
+      <div class="font-caption text-caption text-on-surface-variant mb-1">${escapeHtml(label)}</div>
+      <div class="font-headline-sm text-xl font-bold text-primary">${escapeHtml(String(value))}</div>
+      ${subLabel ? `<div class="font-caption text-[11px] text-outline mt-1">${escapeHtml(subLabel)}</div>` : ''}
+    </div>
+  `;
+}
+
+function _breakdown_row_html(label, count, maxVal) {
+  const pct = maxVal > 0 ? Math.min(100, Math.round((count / maxVal) * 100)) : 0;
+  return `
+    <div class="flex flex-col gap-1">
+      <div class="flex items-center justify-between text-xs font-semibold text-on-surface">
+        <span>${escapeHtml(label)}</span>
+        <span>${count}</span>
+      </div>
+      <div class="w-full h-2 rounded-full bg-surface-container overflow-hidden">
+        <div class="h-full rounded-full bg-primary-container transition-all" style="width:${pct}%"></div>
+      </div>
+    </div>
+  `;
+}
+
+function _render_analytics_svg_chart(containerSelector, series, seriesAKey, seriesALabel, seriesBKey, seriesBLabel) {
+  const $el = $(containerSelector);
+  if (!$el.length) return;
+  if (!Array.isArray(series) || series.length === 0) {
+    $el.html('<div class="text-center py-10 text-on-surface-variant font-body-sm">Belum ada data pada rentang ini.</div>');
+    return;
+  }
+
+  const maxDataPoints = 30;
+  const sliced = series.length > maxDataPoints ? series.slice(series.length - maxDataPoints) : series;
+  const maxVal = Math.max(1, ...sliced.map(d => Math.max(Number(d[seriesAKey] || 0), Number(d[seriesBKey] || 0))));
+
+  const width = 520;
+  const height = 175;
+  const padBottom = 26;
+  const plotHeight = height - padBottom - 10;
+  const step = width / sliced.length;
+  const barW = Math.max(3, Math.min(12, (step - 4) / 2));
+
+  let barsSvg = '';
+  let labelsSvg = '';
+  const labelEvery = Math.max(1, Math.ceil(sliced.length / 6));
+
+  sliced.forEach((pt, idx) => {
+    const valA = Number(pt[seriesAKey] || 0);
+    const valB = Number(pt[seriesBKey] || 0);
+    const hA = Math.round((valA / maxVal) * plotHeight);
+    const hB = Math.round((valB / maxVal) * plotHeight);
+    const xBase = idx * step + (step - barW * 2 - 2) / 2;
+    const yA = 10 + (plotHeight - hA);
+    const yB = 10 + (plotHeight - hB);
+
+    barsSvg += `<rect x="${xBase.toFixed(1)}" y="${yA.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hA)}" rx="2" fill="#583030"><title>${escapeHtml(pt.date)} · ${escapeHtml(seriesALabel)}: ${valA}</title></rect>`;
+    barsSvg += `<rect x="${(xBase + barW + 2).toFixed(1)}" y="${yB.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hB)}" rx="2" fill="#cf9897"><title>${escapeHtml(pt.date)} · ${escapeHtml(seriesBLabel)}: ${valB}</title></rect>`;
+
+    if (idx % labelEvery === 0 || idx === sliced.length - 1) {
+      const shortDate = String(pt.date || '').slice(5);
+      labelsSvg += `<text x="${(xBase + barW).toFixed(1)}" y="${height - 6}" text-anchor="middle" font-size="10" fill="#6b605d">${escapeHtml(shortDate)}</text>`;
+    }
+  });
+
+  $el.html(`
+    <div class="flex items-center gap-4 mb-2 text-xs text-on-surface-variant">
+      <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-primary-container inline-block"></span>${escapeHtml(seriesALabel)}</span>
+      <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-on-primary-container inline-block"></span>${escapeHtml(seriesBLabel)}</span>
+    </div>
+    <svg viewBox="0 0 ${width} ${height}" class="w-full h-44 overflow-visible" role="img" aria-label="Grafik analitik harian">
+      <line x1="0" y1="${10 + plotHeight}" x2="${width}" y2="${10 + plotHeight}" stroke="#e3e2e0" stroke-width="1"/>
+      ${barsSvg}
+      ${labelsSvg}
+    </svg>
+  `);
+}
+
+function init_profile_analytics_page() {
+  switch_analytics_range('30d');
+}
+
+function switch_analytics_range(rangeKey) {
+  window.analyticsState.range = rangeKey;
+  $('.ar-btn').removeClass('bg-primary-container text-on-primary').addClass('bg-surface-container text-on-surface-variant');
+  $(`.ar-btn[data-range="${rangeKey}"]`).removeClass('bg-surface-container text-on-surface-variant').addClass('bg-primary-container text-on-primary');
+
+  const labels = { '7d': '7 Hari Terakhir', '30d': '30 Hari Terakhir', '90d': '90 Hari Terakhir', 'all': 'Semua Waktu' };
+  $('#analytics-period-label').text(labels[rangeKey] || rangeKey);
+  $('#analytics-error-banner').addClass('hidden').text('');
+
+  load_profile_analytics_overview(rangeKey);
+  load_profile_analytics_growth(rangeKey);
+  load_top_performing_posts(1);
+}
+
+function load_profile_analytics_overview(rangeKey) {
+  $.ajax({
+    type: 'GET',
+    url: `/api/analytics/profile?range=${encodeURIComponent(rangeKey)}`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const life = res.overview_lifetime || {};
+      const per = res.period_summary || {};
+
+      const rateText = life.engagement_rate_available ? `${life.engagement_rate}%` : 'Belum tersedia';
+      const rateSub = life.engagement_rate_available ? 'Interaksi / Tayangan' : '0 tayangan tercatat';
+
+      $('#analytics-overview-grid').html([
+        _metric_card_html('Total Followers', life.total_followers || 0),
+        _metric_card_html('Total Following', life.total_following || 0),
+        _metric_card_html('Total Postingan', life.total_posts || 0),
+        _metric_card_html('Total Tayangan', life.total_impressions || 0, 'Sejak fitur aktif'),
+        _metric_card_html('Total Likes', life.total_likes_received || 0),
+        _metric_card_html('Total Komentar', life.total_comments_received || 0),
+        _metric_card_html('Kunjungan Profil', life.total_profile_visits || 0, 'Sejak fitur aktif'),
+        _metric_card_html('Engagement Rate', rateText, rateSub),
+      ].join(''));
+
+      const perRate = per.engagement_rate_available ? `${per.engagement_rate}%` : 'Belum tersedia';
+      $('#analytics-recent-activity').html([
+        _metric_card_html('Follower Baru', per.new_followers || 0),
+        _metric_card_html('Post Dipublikasikan', per.posts_published || 0),
+        _metric_card_html('Tayangan Periode', per.impressions || 0),
+        _metric_card_html('Kunjungan Profil', per.profile_visits || 0),
+        _metric_card_html('Engagement Periode', per.total_engagement || 0),
+        _metric_card_html('Rate Periode', perRate),
+      ].join(''));
+
+      const maxBr = Math.max(1, per.reactions_received || 0, per.comments_received || 0, per.reposts_received || 0, per.quotes_received || 0, per.bookmarks_received || 0);
+      $('#analytics-engagement-breakdown').html([
+        _breakdown_row_html('Reaksi (Like, Bintang, Jempol)', per.reactions_received || 0, maxBr),
+        _breakdown_row_html('Komentar & Balasan', per.comments_received || 0, maxBr),
+        _breakdown_row_html('Repost', per.reposts_received || 0, maxBr),
+        _breakdown_row_html('Quote Post', per.quotes_received || 0, maxBr),
+        _breakdown_row_html('Bookmark', per.bookmarks_received || 0, maxBr),
+      ].join(''));
+
+      const notes = res.tracking_notes || {};
+      let noteText = notes.follower_history_note || '';
+      if (notes.legacy_untimestamped_reactions > 0) {
+        noteText += ` (${notes.legacy_untimestamped_reactions} reaksi lama tidak memiliki timestamp sehingga hanya dihitung pada total seumur hidup.)`;
+      }
+      $('#analytics-transparency-note').text(noteText);
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) { window.location.href = '/login'; return; }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal memuat analitik profil.';
+      $('#analytics-error-banner').removeClass('hidden').text(msg);
+    }
+  });
+}
+
+function load_profile_analytics_growth(rangeKey) {
+  $.ajax({
+    type: 'GET',
+    url: `/api/analytics/profile/growth?range=${encodeURIComponent(rangeKey)}`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const series = res.series || [];
+      _render_analytics_svg_chart('#analytics-performance-chart', series, 'impressions', 'Tayangan', 'engagement', 'Engagement');
+      _render_analytics_svg_chart('#analytics-growth-chart', series, 'new_followers', 'Follower Baru', 'profile_visits', 'Kunjungan Profil');
+    }
+  });
+}
+
+function load_top_performing_posts(page) {
+  page = Math.max(1, page || 1);
+  window.analyticsState.topPage = page;
+  const sortBy = $('#top-posts-sort-select').val() || 'engagement';
+  const rangeKey = window.analyticsState.range || '30d';
+
+  $.ajax({
+    type: 'GET',
+    url: `/api/analytics/profile/top-posts?range=${encodeURIComponent(rangeKey)}&sort=${encodeURIComponent(sortBy)}&page=${page}&limit=5`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const posts = res.posts || [];
+      const $box = $('#analytics-top-posts-list');
+      if (!posts.length) {
+        $box.html('<div class="text-center py-6 text-on-surface-variant font-body-sm">Belum ada postingan untuk dianalisis.</div>');
+        $('#top-posts-pagination').addClass('hidden');
+        return;
+      }
+
+      let html = '';
+      posts.forEach(p => {
+        const snippet = escapeHtml(p.comment || (p.images_count ? `[${p.images_count} Gambar]` : '(Postingan)'));
+        const rateStr = p.engagement_rate_available ? `${p.engagement_rate}% ER` : 'ER -';
+        html += `
+          <div class="p-space-md rounded-xl bg-surface-container-low/60 border border-outline-variant/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <p class="font-body-sm text-body-sm text-on-surface font-medium line-clamp-2 m-0">${snippet}</p>
+              <div class="font-caption text-caption text-on-surface-variant mt-1 flex flex-wrap gap-3">
+                <span>${p.impressions} tayangan</span>
+                <span>${p.likes} likes</span>
+                <span>${p.comments} komentar</span>
+                <span>${p.reposts + p.quotes} repost/quote</span>
+                <span class="font-semibold text-primary">${rateStr}</span>
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <a href="/post/${encodeURIComponent(p._id)}" class="px-3 py-1 rounded-full bg-surface-container text-on-surface font-caption text-xs no-underline hover:bg-surface-container-high">Lihat Post</a>
+              <a href="/analytics/posts/${encodeURIComponent(p._id)}" class="px-3 py-1 rounded-full bg-primary-container text-on-primary font-caption text-xs no-underline hover:bg-primary">Detail</a>
+            </div>
+          </div>
+        `;
+      });
+      $box.html(html);
+
+      const $pag = $('#top-posts-pagination');
+      if (res.total_posts > res.limit) {
+        $pag.removeClass('hidden');
+        $('#top-posts-page-info').text(`Halaman ${res.page} (${res.total_posts} postingan)`);
+        $('#top-posts-prev').prop('disabled', res.page <= 1).toggleClass('opacity-40', res.page <= 1);
+        $('#top-posts-next').prop('disabled', !res.has_more).toggleClass('opacity-40', !res.has_more);
+      } else {
+        $pag.addClass('hidden');
+      }
+    }
+  });
+}
+
+function load_post_analytics(postId, rangeKey) {
+  rangeKey = rangeKey || '30d';
+  $('.pa-range-btn').removeClass('bg-primary-container text-on-primary').addClass('bg-surface-container text-on-surface-variant');
+  $(`.pa-range-btn[data-range="${rangeKey}"]`).removeClass('bg-surface-container text-on-surface-variant').addClass('bg-primary-container text-on-primary');
+
+  $.ajax({
+    type: 'GET',
+    url: `/api/analytics/posts/${encodeURIComponent(postId)}?range=${encodeURIComponent(rangeKey)}`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const p = res.post || {};
+      const life = res.lifetime || {};
+      const per = res.period || {};
+
+      const dateStr = p.date ? time2str(new Date(p.date)) : '-';
+      $('#post-analytics-preview').html(`
+        <div class="font-caption text-caption text-on-surface-variant mb-1">Dipublikasikan: ${escapeHtml(dateStr)}</div>
+        <p class="font-body-md text-body-md text-on-surface whitespace-pre-wrap m-0">${escapeHtml(p.comment || '(Lampiran gambar tanpa teks)')}</p>
+      `);
+
+      const rateStr = life.engagement_rate_available ? `${life.engagement_rate}%` : 'Belum tersedia';
+      const rateSub = life.engagement_rate_available ? 'Total Interaksi / Tayangan' : 'Tayangan = 0';
+      $('#post-analytics-overview').html([
+        _metric_card_html('Total Tayangan', life.impressions || 0, `${life.unique_viewers || 0} unique viewers`),
+        _metric_card_html('Total Engagement', life.total_engagement || 0),
+        _metric_card_html('Engagement Rate', rateStr, rateSub),
+        _metric_card_html('Total Bookmarks', life.bookmarks || 0),
+      ].join(''));
+
+      const maxBr = Math.max(1, life.total_reactions || 0, life.comments || 0, life.reposts || 0, life.quotes || 0, life.bookmarks || 0);
+      $('#post-analytics-breakdown').html([
+        _breakdown_row_html(`Reaksi (Likes: ${life.likes || 0}, Stars: ${life.stars || 0}, Thumbs: ${life.thumbs || 0})`, life.total_reactions || 0, maxBr),
+        _breakdown_row_html('Komentar & Balasan', life.comments || 0, maxBr),
+        _breakdown_row_html('Repost', life.reposts || 0, maxBr),
+        _breakdown_row_html('Quote Post', life.quotes || 0, maxBr),
+        _breakdown_row_html('Bookmark', life.bookmarks || 0, maxBr),
+      ].join(''));
+      $('#post-analytics-formula-note').text(`Rumus: ${res.engagement_formula}`);
+
+      const perRate = per.engagement_rate_available ? `${per.engagement_rate}%` : 'Belum tersedia';
+      $('#post-analytics-period').html([
+        _metric_card_html('Tayangan Periode', per.impressions || 0),
+        _metric_card_html('Interaksi Periode', per.total_engagement || 0),
+        _metric_card_html('Komentar Baru', per.comments || 0),
+        _metric_card_html('Engagement Rate', perRate),
+      ].join(''));
+
+      _render_analytics_svg_chart('#post-analytics-chart', res.performance_series || [], 'impressions', 'Tayangan', 'engagement', 'Engagement');
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal memuat detail analitik postingan.');
+    }
+  });
 }
