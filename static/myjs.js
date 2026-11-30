@@ -1876,6 +1876,10 @@ function render_notification_item(notif) {
     typeIcon = 'format_quote';
     typeBg = 'bg-primary-container text-on-primary';
     targetUrl = notif.post_exists && notif.post_id ? `/#${encodeURIComponent(notif.post_id)}` : 'javascript:void(0)';
+  } else if (notif.type === 'direct_message') {
+    typeIcon = 'mail';
+    typeBg = 'bg-primary-container text-on-primary';
+    targetUrl = notif.conversation_id ? `/messages?conversation_id=${encodeURIComponent(notif.conversation_id)}` : '/messages';
   }
 
   let postSnippetHtml = '';
@@ -4518,4 +4522,607 @@ function submit_community_post() {
       handle_ajax_error(xhr, 'Gagal mengirim postingan komunitas.');
     }
   });
+}
+
+// ==========================================
+// DIRECT MESSAGING (DM) & INBOX CONTROLLER
+// ==========================================
+
+window.dmState = {
+  username: '',
+  conversations: [],
+  activeConvId: null,
+  activeConversation: null,
+  messages: [],
+  messagesHasMore: false,
+  messagesCursor: null,
+  lastMessageId: null,
+  replyTo: null,       // { _id, sender_id, content }
+  editingMsgId: null,
+  pollTimer: null,
+  loadingMessages: false
+};
+
+function fetch_dm_unread_count() {
+  $.ajax({
+    type: 'GET',
+    url: '/api/messages/unread_count',
+    success: function (res) {
+      if (res && res.result === 'success') {
+        _update_dm_unread_badge(res.unread_count || 0);
+      }
+    }
+  });
+}
+
+function _update_dm_unread_badge(count) {
+  const $badge = $('#nav-dm-unread-badge');
+  if (!$badge.length) return;
+  if (count > 0) {
+    $badge.text(count > 99 ? '99+' : count).removeClass('hidden');
+  } else {
+    $badge.addClass('hidden').text('');
+  }
+}
+
+$(document).ready(function () {
+  if ($('#nav-dm-unread-badge').length && !$('#dm-inbox-root').length) {
+    fetch_dm_unread_count();
+  }
+});
+
+function init_dm_inbox_page() {
+  const $root = $('#dm-inbox-root');
+  if (!$root.length) return;
+
+  window.dmState.username = $root.attr('data-username') || '';
+  const initialTo = ($root.attr('data-initial-to') || '').trim();
+  const initialConv = ($root.attr('data-initial-conversation') || '').trim();
+
+  load_dm_conversations(function () {
+    if (initialTo) {
+      start_or_open_dm_with_user(initialTo);
+    } else if (initialConv) {
+      open_dm_conversation(initialConv);
+    }
+  });
+
+  // Adaptive HTTP polling saat tab aktif untuk pesan masuk & read receipt realtime-like
+  if (window.dmState.pollTimer) {
+    clearInterval(window.dmState.pollTimer);
+  }
+  window.dmState.pollTimer = setInterval(function () {
+    if (document.hidden) return;
+    poll_dm_updates();
+  }, 4000);
+}
+
+function open_new_dm_modal() {
+  $('#new-dm-error').addClass('hidden').text('');
+  $('#new-dm-username').val('');
+  $('#new-dm-modal').removeClass('hidden');
+  setTimeout(function () { $('#new-dm-username').focus(); }, 50);
+}
+
+function close_new_dm_modal() {
+  $('#new-dm-modal').addClass('hidden');
+}
+
+function submit_start_new_dm(e) {
+  if (e) e.preventDefault();
+  const uname = ($('#new-dm-username').val() || '').trim().replace(/^@/, '');
+  if (!uname) return;
+
+  const $btn = $('#new-dm-submit-btn');
+  $btn.prop('disabled', true).text('Membuka...');
+  $('#new-dm-error').addClass('hidden').text('');
+
+  $.ajax({
+    type: 'POST',
+    url: '/api/messages/conversations',
+    contentType: 'application/json',
+    data: JSON.stringify({ recipient: uname }),
+    success: function (res) {
+      $btn.prop('disabled', false).text('Buka Obrolan');
+      if (res.result === 'success' && res.conversation) {
+        close_new_dm_modal();
+        load_dm_conversations(function () {
+          open_dm_conversation(res.conversation._id);
+        });
+      } else {
+        $('#new-dm-error').removeClass('hidden').text(res.msg || 'Gagal membuka percakapan.');
+      }
+    },
+    error: function (xhr) {
+      $btn.prop('disabled', false).text('Buka Obrolan');
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal membuka percakapan.';
+      $('#new-dm-error').removeClass('hidden').text(msg);
+    }
+  });
+}
+
+function start_or_open_dm_with_user(username) {
+  if (!username) return;
+  $.ajax({
+    type: 'POST',
+    url: '/api/messages/conversations',
+    contentType: 'application/json',
+    data: JSON.stringify({ recipient: username }),
+    success: function (res) {
+      if (res.result === 'success' && res.conversation) {
+        load_dm_conversations(function () {
+          open_dm_conversation(res.conversation._id);
+        });
+      }
+    },
+    error: function (xhr) {
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Tidak dapat memulai percakapan dengan pengguna ini.';
+      alert(msg);
+    }
+  });
+}
+
+function load_dm_conversations(onDone) {
+  $.ajax({
+    type: 'GET',
+    url: '/api/messages/conversations?limit=50',
+    success: function (res) {
+      if (res.result === 'success') {
+        window.dmState.conversations = res.conversations || [];
+        render_dm_conversations_list(window.dmState.conversations);
+        const totalUnread = window.dmState.conversations.reduce((acc, c) => acc + (c.unread_count || 0), 0);
+        _update_dm_unread_badge(totalUnread);
+      }
+      if (typeof onDone === 'function') onDone();
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      $('#dm-conversations-list').html('<div class="p-6 text-center text-error font-body-sm">Gagal memuat percakapan.</div>');
+      if (typeof onDone === 'function') onDone();
+    }
+  });
+}
+
+function filter_dm_conversations(query) {
+  const q = String(query || '').trim().toLowerCase().replace(/^@/, '');
+  if (!q) {
+    render_dm_conversations_list(window.dmState.conversations);
+    return;
+  }
+  const filtered = window.dmState.conversations.filter(c => {
+    const o = c.other_user || {};
+    return (o.username || '').toLowerCase().includes(q)
+      || (o.profile_name || '').toLowerCase().includes(q)
+      || (c.last_message_preview || '').toLowerCase().includes(q);
+  });
+  render_dm_conversations_list(filtered);
+}
+
+function render_dm_conversations_list(list) {
+  const $box = $('#dm-conversations-list');
+  if (!list || list.length === 0) {
+    $box.html(`
+      <div class="p-8 text-center">
+        <span class="material-symbols-outlined text-[40px] text-outline-variant mb-2 block mx-auto">chat_bubble_outline</span>
+        <p class="font-label-md text-label-md text-on-surface mb-1">Belum ada percakapan</p>
+        <p class="font-body-sm text-body-sm text-on-surface-variant mb-4">Kirim pesan langsung ke pengguna lain untuk memulai obrolan.</p>
+        <button type="button" onclick="open_new_dm_modal()" class="px-4 py-1.5 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm border-0 cursor-pointer">Pesan Baru</button>
+      </div>
+    `);
+    return;
+  }
+
+  let html = '';
+  list.forEach(c => {
+    const o = c.other_user || {};
+    const isActive = (window.dmState.activeConvId === c._id);
+    const avatar = sanitizeAvatarUrl(o.profile_pic_real);
+    const safeName = escapeHtml(o.profile_name || o.username);
+    const safeUser = escapeHtml(o.username);
+    const timeStr = c.last_message_at ? time2str(new Date(c.last_message_at)) : '';
+    const preview = c.last_message_preview ? escapeHtml(c.last_message_preview) : '<span class="italic text-outline">Belum ada pesan</span>';
+    const unreadPill = c.unread_count > 0
+      ? `<span class="px-1.5 py-0.5 rounded-full bg-primary-container text-on-primary text-[10px] font-bold shrink-0">${c.unread_count > 99 ? '99+' : c.unread_count}</span>`
+      : '';
+    const blockedTag = c.is_blocked ? '<span class="text-[10px] text-error font-semibold ml-1">[Diblokir]</span>' : '';
+
+    html += `
+      <button type="button"
+              onclick="open_dm_conversation('${escapeHtml(c._id)}')"
+              class="w-full text-left px-space-md py-3 flex items-center gap-3 border-0 cursor-pointer transition-colors ${isActive ? 'bg-secondary-container/70' : 'bg-transparent hover:bg-surface-container-low'}">
+        <img src="${avatar}" alt="${safeName}" class="w-11 h-11 rounded-full object-cover shrink-0" onerror="this.src='/static/profile_pics/profile_placeholder.png'"/>
+        <div class="flex-1 min-w-0">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-label-md text-label-md text-on-surface truncate ${c.unread_count > 0 ? 'font-bold' : ''}">${safeName}${blockedTag}</span>
+            <span class="font-caption text-caption text-on-surface-variant shrink-0">${escapeHtml(timeStr)}</span>
+          </div>
+          <div class="flex items-center justify-between gap-2 mt-0.5">
+            <span class="font-body-sm text-body-sm truncate ${c.unread_count > 0 ? 'text-on-surface font-semibold' : 'text-on-surface-variant'}">${preview}</span>
+            ${unreadPill}
+          </div>
+        </div>
+      </button>
+    `;
+  });
+  $box.html(html);
+}
+
+function back_to_dm_inbox() {
+  window.dmState.activeConvId = null;
+  window.dmState.activeConversation = null;
+  clear_dm_composer_context();
+  $('#dm-list-pane').removeClass('hidden').addClass('flex');
+  $('#dm-chat-pane').addClass('hidden').removeClass('flex');
+  render_dm_conversations_list(window.dmState.conversations);
+}
+
+function open_dm_conversation(convId) {
+  if (!convId) return;
+  window.dmState.activeConvId = convId;
+  window.dmState.messages = [];
+  window.dmState.messagesCursor = null;
+  window.dmState.messagesHasMore = false;
+  window.dmState.lastMessageId = null;
+  clear_dm_composer_context();
+
+  // Responsive mobile view transition: tampilkan chat pane, sembunyikan list pane di layar kecil
+  $('#dm-list-pane').addClass('hidden md:flex');
+  $('#dm-chat-pane').removeClass('hidden').addClass('flex');
+  $('#dm-chat-empty').addClass('hidden');
+  $('#dm-active-chat').removeClass('hidden').addClass('flex');
+
+  $('#dm-messages-container').html('<div class="text-center py-8 text-on-surface-variant font-body-sm"><i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat pesan...</div>');
+  render_dm_conversations_list(window.dmState.conversations);
+
+  load_dm_messages(convId, null, function () {
+    mark_dm_conversation_read(convId);
+  });
+}
+
+function _apply_dm_conversation_header(conv) {
+  if (!conv) return;
+  window.dmState.activeConversation = conv;
+  const o = conv.other_user || {};
+  $('#dm-header-profile-link').attr('href', `/user/${encodeURIComponent(o.username || '')}`);
+  $('#dm-header-avatar').attr('src', sanitizeAvatarUrl(o.profile_pic_real));
+  $('#dm-header-name').text(o.profile_name || o.username || '');
+  $('#dm-header-username').text(`@${o.username || ''}`);
+
+  let badges = '';
+  if (conv.is_blocked) {
+    badges += '<span class="px-2.5 py-0.5 rounded-full bg-error-container text-on-error-container text-[11px] font-semibold">Diblokir</span>';
+  } else if (!o.is_active) {
+    badges += '<span class="px-2.5 py-0.5 rounded-full bg-surface-container text-on-surface-variant text-[11px] font-semibold">Tidak Aktif</span>';
+  }
+  $('#dm-header-badges').html(badges);
+
+  if (conv.can_message) {
+    $('#dm-blocked-banner').addClass('hidden').text('');
+    $('#dm-composer-form').removeClass('hidden');
+  } else {
+    $('#dm-blocked-banner').removeClass('hidden').text(conv.restriction_reason || 'Pengiriman pesan saat ini dibatasi.');
+    $('#dm-composer-form').addClass('hidden');
+  }
+}
+
+function load_dm_messages(convId, cursor, onDone) {
+  if (window.dmState.loadingMessages) return;
+  window.dmState.loadingMessages = true;
+
+  const url = `/api/messages/conversations/${encodeURIComponent(convId)}/messages?limit=30${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+  $.ajax({
+    type: 'GET',
+    url: url,
+    success: function (res) {
+      window.dmState.loadingMessages = false;
+      if (res.result !== 'success') return;
+      if (res.conversation) {
+        _apply_dm_conversation_header(res.conversation);
+      }
+
+      const incoming = res.messages || [];
+      window.dmState.messagesHasMore = Boolean(res.has_more);
+      window.dmState.messagesCursor = res.next_cursor || null;
+
+      if (cursor) {
+        const $scroll = $('#dm-messages-scroll');
+        const prevHeight = $scroll[0] ? $scroll[0].scrollHeight : 0;
+        window.dmState.messages = incoming.concat(window.dmState.messages);
+        render_dm_messages_thread();
+        if ($scroll[0]) {
+          $scroll[0].scrollTop = $scroll[0].scrollHeight - prevHeight;
+        }
+      } else {
+        window.dmState.messages = incoming;
+        render_dm_messages_thread();
+        _scroll_dm_to_bottom();
+      }
+
+      if (window.dmState.messages.length > 0) {
+        window.dmState.lastMessageId = window.dmState.messages[window.dmState.messages.length - 1]._id;
+      }
+      if (typeof onDone === 'function') onDone();
+    },
+    error: function (xhr) {
+      window.dmState.loadingMessages = false;
+      handle_ajax_error(xhr, 'Gagal memuat pesan.');
+    }
+  });
+}
+
+function load_older_dm_messages() {
+  if (!window.dmState.activeConvId || !window.dmState.messagesHasMore || !window.dmState.messagesCursor) return;
+  load_dm_messages(window.dmState.activeConvId, window.dmState.messagesCursor);
+}
+
+function _scroll_dm_to_bottom() {
+  const el = document.getElementById('dm-messages-scroll');
+  if (el) {
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
+function render_dm_messages_thread() {
+  const $wrap = $('#dm-messages-container');
+  if (window.dmState.messagesHasMore && window.dmState.messagesCursor) {
+    $('#dm-load-older-wrap').removeClass('hidden');
+  } else {
+    $('#dm-load-older-wrap').addClass('hidden');
+  }
+
+  if (!window.dmState.messages.length) {
+    $wrap.html('<div class="text-center py-10 text-on-surface-variant font-body-sm">Belum ada pesan. Mulailah menyapa!</div>');
+    return;
+  }
+
+  let html = '';
+  window.dmState.messages.forEach(m => {
+    html += render_dm_message_bubble(m);
+  });
+  $wrap.html(html);
+}
+
+function render_dm_message_bubble(m) {
+  const isMine = Boolean(m.is_mine);
+  const timeStr = m.created_at ? _format_hhmm(m.created_at) : '';
+  const editedTag = m.is_edited ? '<span class="italic opacity-75 ml-1">· diedit</span>' : '';
+  const readReceipt = isMine
+    ? (m.is_read
+      ? '<span class="ml-1 text-emerald-700 font-semibold" title="Dibaca">✓✓ Dibaca</span>'
+      : '<span class="ml-1 opacity-75" title="Terkirim">✓ Terkirim</span>')
+    : '';
+
+  let replyHtml = '';
+  if (m.reply_to_snapshot && m.reply_to_snapshot.content) {
+    replyHtml = `
+      <div class="mb-1.5 px-2.5 py-1 rounded-lg text-[11px] border-l-2 ${isMine ? 'bg-black/15 border-white/60 text-on-primary/90' : 'bg-surface-container-low border-primary/60 text-on-surface-variant'}">
+        <div class="font-bold">@${escapeHtml(m.reply_to_snapshot.sender_id)}</div>
+        <div class="truncate">${escapeHtml(m.reply_to_snapshot.content)}</div>
+      </div>
+    `;
+  }
+
+  const bubbleColors = isMine
+    ? 'bg-primary-container text-on-primary rounded-2xl rounded-br-sm'
+    : 'bg-surface-container-lowest text-on-surface border border-outline-variant/30 rounded-2xl rounded-bl-sm';
+
+  const editBtn = m.can_edit
+    ? `<button type="button" onclick="start_edit_dm_message('${escapeHtml(m._id)}')" class="p-1 rounded-full hover:bg-surface-container text-on-surface-variant border-0 bg-transparent cursor-pointer" title="Edit pesan"><span class="material-symbols-outlined text-[15px]">edit</span></button>`
+    : '';
+
+  return `
+    <div class="dm-msg-row flex flex-col ${isMine ? 'items-end' : 'items-start'}" id="dm-msg-${escapeHtml(m._id)}">
+      <div class="flex items-end gap-1.5 max-w-[82%] sm:max-w-[72%] ${isMine ? 'flex-row-reverse' : 'flex-row'}">
+        <div class="px-3.5 py-2 shadow-sm ${bubbleColors}">
+          ${replyHtml}
+          <div class="font-body-sm text-body-sm whitespace-pre-wrap break-words leading-relaxed" id="dm-msg-content-${escapeHtml(m._id)}">${escapeHtml(m.content)}</div>
+        </div>
+        <div class="dm-msg-actions opacity-0 transition-opacity flex items-center gap-0.5 shrink-0">
+          <button type="button" onclick="start_reply_dm_message('${escapeHtml(m._id)}')" class="p-1 rounded-full hover:bg-surface-container text-on-surface-variant border-0 bg-transparent cursor-pointer" title="Balas"><span class="material-symbols-outlined text-[15px]">reply</span></button>
+          <button type="button" onclick="copy_dm_message('${escapeHtml(m._id)}')" class="p-1 rounded-full hover:bg-surface-container text-on-surface-variant border-0 bg-transparent cursor-pointer" title="Salin teks"><span class="material-symbols-outlined text-[15px]">content_copy</span></button>
+          ${editBtn}
+          <button type="button" onclick="delete_dm_message_for_self('${escapeHtml(m._id)}')" class="p-1 rounded-full hover:bg-error-container text-on-surface-variant hover:text-error border-0 bg-transparent cursor-pointer" title="Hapus untuk saya"><span class="material-symbols-outlined text-[15px]">delete</span></button>
+        </div>
+      </div>
+      <div class="font-caption text-[11px] text-on-surface-variant mt-0.5 px-1 flex items-center">
+        <span>${escapeHtml(timeStr)}</span>${editedTag}${readReceipt}
+      </div>
+    </div>
+  `;
+}
+
+function handle_dm_input_keydown(e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    submit_dm_message(e);
+  }
+}
+
+function start_reply_dm_message(msgId) {
+  const m = window.dmState.messages.find(x => x._id === msgId);
+  if (!m) return;
+  window.dmState.editingMsgId = null;
+  window.dmState.replyTo = { _id: m._id, sender_id: m.sender_id, content: m.content };
+  $('#dm-context-title').text(`Membalas @${m.sender_id}`);
+  $('#dm-context-snippet').text(m.content);
+  $('#dm-composer-context').removeClass('hidden');
+  $('#dm-message-input').focus();
+}
+
+function start_edit_dm_message(msgId) {
+  const m = window.dmState.messages.find(x => x._id === msgId);
+  if (!m || !m.can_edit) return;
+  window.dmState.replyTo = null;
+  window.dmState.editingMsgId = m._id;
+  $('#dm-context-title').text('Mengedit pesan');
+  $('#dm-context-snippet').text(m.content);
+  $('#dm-composer-context').removeClass('hidden');
+  $('#dm-message-input').val(m.content).focus();
+}
+
+function clear_dm_composer_context() {
+  window.dmState.replyTo = null;
+  window.dmState.editingMsgId = null;
+  $('#dm-composer-context').addClass('hidden');
+  $('#dm-context-title').text('');
+  $('#dm-context-snippet').text('');
+}
+
+function copy_dm_message(msgId) {
+  const m = window.dmState.messages.find(x => x._id === msgId);
+  if (!m) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(m.content).then(function () {
+      $('#dm-send-status').text('Teks pesan disalin.');
+      setTimeout(function () { $('#dm-send-status').text(''); }, 2000);
+    });
+  } else {
+    const tmp = document.createElement('textarea');
+    tmp.value = m.content;
+    document.body.appendChild(tmp);
+    tmp.select();
+    document.execCommand('copy');
+    document.body.removeChild(tmp);
+    $('#dm-send-status').text('Teks pesan disalin.');
+    setTimeout(function () { $('#dm-send-status').text(''); }, 2000);
+  }
+}
+
+function delete_dm_message_for_self(msgId) {
+  if (!confirm('Hapus pesan ini untuk Anda? Pesan tetap terlihat bagi lawan bicara.')) return;
+  $.ajax({
+    type: 'DELETE',
+    url: `/api/messages/${encodeURIComponent(msgId)}`,
+    success: function (res) {
+      if (res.result === 'success') {
+        window.dmState.messages = window.dmState.messages.filter(x => x._id !== msgId);
+        render_dm_messages_thread();
+        load_dm_conversations();
+      }
+    },
+    error: function (xhr) { handle_ajax_error(xhr, 'Gagal menghapus pesan.'); }
+  });
+}
+
+function submit_dm_message(e) {
+  if (e) e.preventDefault();
+  const convId = window.dmState.activeConvId;
+  if (!convId) return;
+
+  const content = ($('#dm-message-input').val() || '').trim();
+  $('#dm-send-error').addClass('hidden').text('');
+  if (!content) return;
+  if (content.length > 2000) {
+    $('#dm-send-error').removeClass('hidden').text('Panjang pesan maksimal 2.000 karakter.');
+    return;
+  }
+
+  const $btn = $('#dm-send-btn');
+  $btn.prop('disabled', true).addClass('opacity-60');
+  $('#dm-send-status').text(window.dmState.editingMsgId ? 'Menyimpan perubahan...' : 'Mengirim...');
+
+  if (window.dmState.editingMsgId) {
+    const editId = window.dmState.editingMsgId;
+    $.ajax({
+      type: 'PUT',
+      url: `/api/messages/${encodeURIComponent(editId)}`,
+      contentType: 'application/json',
+      data: JSON.stringify({ content: content }),
+      success: function (res) {
+        $btn.prop('disabled', false).removeClass('opacity-60');
+        $('#dm-send-status').text('');
+        if (res.result === 'success' && res.message) {
+          const idx = window.dmState.messages.findIndex(x => x._id === editId);
+          if (idx !== -1) window.dmState.messages[idx] = res.message;
+          $('#dm-message-input').val('');
+          clear_dm_composer_context();
+          render_dm_messages_thread();
+          load_dm_conversations();
+        }
+      },
+      error: function (xhr) {
+        $btn.prop('disabled', false).removeClass('opacity-60');
+        $('#dm-send-status').text('');
+        const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal mengedit pesan.';
+        $('#dm-send-error').removeClass('hidden').text(msg);
+      }
+    });
+    return;
+  }
+
+  const payload = { content: content };
+  if (window.dmState.replyTo && window.dmState.replyTo._id) {
+    payload.reply_to_id = window.dmState.replyTo._id;
+  }
+
+  $.ajax({
+    type: 'POST',
+    url: `/api/messages/conversations/${encodeURIComponent(convId)}/messages`,
+    contentType: 'application/json',
+    data: JSON.stringify(payload),
+    success: function (res) {
+      $btn.prop('disabled', false).removeClass('opacity-60');
+      $('#dm-send-status').text('');
+      if (res.result === 'success' && res.message && res.message.delivered) {
+        $('#dm-message-input').val('');
+        clear_dm_composer_context();
+        window.dmState.messages.push(res.message);
+        window.dmState.lastMessageId = res.message._id;
+        render_dm_messages_thread();
+        _scroll_dm_to_bottom();
+        load_dm_conversations();
+      }
+    },
+    error: function (xhr) {
+      $btn.prop('disabled', false).removeClass('opacity-60');
+      $('#dm-send-status').text('');
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal mengirim pesan.';
+      $('#dm-send-error').removeClass('hidden').text(msg);
+    }
+  });
+}
+
+function mark_dm_conversation_read(convId) {
+  if (!convId) return;
+  $.post(`/api/messages/conversations/${encodeURIComponent(convId)}/read`, function (res) {
+    if (res && res.result === 'success') {
+      _update_dm_unread_badge(res.unread_count || 0);
+      if (typeof fetch_unread_notifications_count === 'function') fetch_unread_notifications_count();
+      const targetConv = window.dmState.conversations.find(c => c._id === convId);
+      if (targetConv) {
+        targetConv.unread_count = 0;
+        render_dm_conversations_list(window.dmState.conversations);
+      }
+    }
+  });
+}
+
+function poll_dm_updates() {
+  load_dm_conversations();
+  const convId = window.dmState.activeConvId;
+  if (!convId) return;
+
+  const afterId = window.dmState.lastMessageId;
+  if (afterId) {
+    $.ajax({
+      type: 'GET',
+      url: `/api/messages/conversations/${encodeURIComponent(convId)}/messages?after_id=${encodeURIComponent(afterId)}&limit=30`,
+      success: function (res) {
+        if (res && res.result === 'success' && Array.isArray(res.messages) && res.messages.length > 0) {
+          res.messages.forEach(nm => {
+            if (!window.dmState.messages.some(m => m._id === nm._id)) {
+              window.dmState.messages.push(nm);
+            }
+          });
+          window.dmState.lastMessageId = window.dmState.messages[window.dmState.messages.length - 1]._id;
+          render_dm_messages_thread();
+          _scroll_dm_to_bottom();
+          mark_dm_conversation_read(convId);
+        }
+      }
+    });
+  }
 }

@@ -75,10 +75,19 @@ def _match_filter(doc, filt):
                     elif cur not in operand:
                         return False
                 elif op == "$ne":
-                    if cur == operand:
+                    if isinstance(cur, list) and not isinstance(operand, list):
+                        if operand in cur:
+                            return False
+                    elif cur == operand:
                         return False
                 elif op == "$lt":
                     if not (cur is not None and str(cur) < str(operand)):
+                        return False
+                elif op == "$lte":
+                    if not (cur is not None and str(cur) <= str(operand)):
+                        return False
+                elif op == "$gt":
+                    if not (cur is not None and str(cur) > str(operand)):
                         return False
                 elif op == "$gte":
                     if not (cur is not None and str(cur) >= str(operand)):
@@ -184,11 +193,19 @@ class _MockCollection:
         for d in docs:
             self.insert_one(d)
 
+    def _apply_update(self, d, update):
+        if "$set" in update:
+            d.update(update["$set"])
+        if "$addToSet" in update:
+            for field, val in update["$addToSet"].items():
+                arr = d.setdefault(field, [])
+                if isinstance(arr, list) and val not in arr:
+                    arr.append(val)
+
     def update_one(self, filt, update):
         for d in self.docs:
             if _match_filter(d, filt):
-                if "$set" in update:
-                    d.update(update["$set"])
+                self._apply_update(d, update)
                 return _UpdateResult(1)
         return _UpdateResult(0)
 
@@ -196,8 +213,7 @@ class _MockCollection:
         cnt = 0
         for d in self.docs:
             if _match_filter(d, filt):
-                if "$set" in update:
-                    d.update(update["$set"])
+                self._apply_update(d, update)
                 cnt += 1
         return _UpdateResult(cnt)
 
@@ -273,6 +289,10 @@ class _MockDB:
         self.communities = _MockCollection()
         self.community_members = _MockCollection()
         self.community_requests = _MockCollection()
+        self.conversations = _MockCollection()
+        self.messages = _MockCollection()
+        self.blocks = _MockCollection()
+        self.mutes = _MockCollection()
 
 
 def run_tests(use_mock_db=False):

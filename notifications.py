@@ -10,7 +10,8 @@ def create_notification(
     post_id: str = None,
     comment_id: str = None,
     action_type: str = None,
-    message: str = None
+    message: str = None,
+    conversation_id: str = None
 ):
     """
     Membuat dokumen notifikasi baru di db.notifications secara aman dan server-side.
@@ -31,6 +32,8 @@ def create_notification(
     post_id = str(post_id).strip() if post_id else None
     comment_id = str(comment_id).strip() if comment_id else None
     action_type = str(action_type).strip().lower() if action_type else None
+
+    conversation_id = str(conversation_id).strip() if conversation_id else None
 
     # 1. Deduplikasi Follow: jika notifikasi follow yang belum dibaca sudah ada dari actor yang sama
     if notif_type == 'follow':
@@ -89,6 +92,25 @@ def create_notification(
         if existing:
             return str(existing['_id'])
 
+    # 6. Deduplikasi Direct Message: cegah notifikasi berlebih pada percakapan aktif yang belum dibaca
+    elif notif_type == 'direct_message' and conversation_id:
+        existing = db.notifications.find_one({
+            'recipient': recipient,
+            'actor': actor,
+            'type': 'direct_message',
+            'conversation_id': conversation_id,
+            'is_read': False
+        })
+        if existing:
+            db.notifications.update_one(
+                {'_id': existing['_id']},
+                {'$set': {
+                    'message': message or 'mengirim pesan baru dalam percakapan Anda.',
+                    'created_at': datetime.now(timezone.utc).isoformat()
+                }}
+            )
+            return str(existing['_id'])
+
     # Generate pesan default jika tidak disertakan
     if not message:
         if notif_type == 'follow':
@@ -110,6 +132,8 @@ def create_notification(
             message = "merepost postingan Anda."
         elif notif_type == 'quote':
             message = "mengutip postingan Anda."
+        elif notif_type == 'direct_message':
+            message = "mengirim pesan langsung kepada Anda."
         elif notif_type == 'community_join_request':
             message = "meminta bergabung ke komunitas Anda."
         elif notif_type == 'community_invite':
@@ -127,6 +151,7 @@ def create_notification(
         'action_type': action_type,
         'post_id': post_id,
         'comment_id': comment_id,
+        'conversation_id': conversation_id,
         'message': message,
         'created_at': now_iso,
         'is_read': False
@@ -209,6 +234,7 @@ def get_user_notifications(username: str, cursor: str = None, limit: int = 20):
             'type': n.get('type'),
             'action_type': n.get('action_type'),
             'post_id': post_id_str,
+            'conversation_id': n.get('conversation_id'),
             'post_exists': (post_doc is not None) if post_id_str else True,
             'post_snippet': post_snippet,
             'comment_id': n.get('comment_id'),
@@ -280,3 +306,19 @@ def cleanup_notifications_for_post(post_id: str):
         return 0
     result = db.notifications.delete_many({'post_id': str(post_id)})
     return result.deleted_count
+
+
+def mark_dm_notifications_read(username: str, conversation_id: str) -> int:
+    """Menandai notifikasi DM belum dibaca untuk percakapan tertentu sebagai sudah dibaca."""
+    if not username or not conversation_id:
+        return 0
+    result = db.notifications.update_many(
+        {
+            'recipient': username,
+            'type': 'direct_message',
+            'conversation_id': str(conversation_id),
+            'is_read': False,
+        },
+        {'$set': {'is_read': True}}
+    )
+    return getattr(result, 'modified_count', 0)

@@ -47,6 +47,7 @@ from notifications import (
     mark_notification_as_read,
     mark_all_notifications_as_read,
     cleanup_notifications_for_post,
+    mark_dm_notifications_read,
 )
 
 load_dotenv()
@@ -4753,6 +4754,728 @@ def community_posts_api(identifier):
         for img in saved_images:
             safe_delete_post_image(img.get('filename'), check_db_refs=False)
         return jsonify({'result': 'fail', 'msg': f'Gagal membuat postingan komunitas: {exc}'}), 500
+
+
+# ==========================================
+# DIRECT MESSAGING (DM) SUBSYSTEM
+# ==========================================
+
+DM_MAX_MESSAGE_LENGTH = 2000
+DM_EDIT_WINDOW_SECONDS = int(os.getenv("DM_EDIT_WINDOW_SECONDS", "900"))  # 15 menit
+
+
+def _emit_dm_realtime_event(event_name: str, payload: dict):
+    """
+    Hook event terdesentralisasi agar integrasi Flask-SocketIO (realtime push) dapat
+    dipasang di masa depan tanpa mengubah kontrak endpoint HTTP yang sudah ada.
+    """
+    hook = app.config.get("DM_REALTIME_HOOK")
+    if callable(hook):
+        try:
+            hook(event_name, payload)
+        except Exception:
+            pass
+
+
+def _is_dm_account_active(user_doc: dict) -> bool:
+    """Memeriksa apakah akun pengguna aktif (tidak deactivated atau suspended)."""
+    if not user_doc:
+        return False
+    if user_doc.get("is_deactivated") or user_doc.get("is_suspended"):
+        return False
+    status_val = str(user_doc.get("status") or user_doc.get("account_status") or "active").strip().lower()
+    return status_val not in ("deactivated", "suspended", "disabled", "banned")
+
+
+def _is_dm_blocked(user_a: str, user_b: str, doc_a: dict = None, doc_b: dict = None) -> bool:
+    """Memeriksa status blokir dua arah melalui koleksi db.blocks maupun daftar blocked_users."""
+    if not user_a or not user_b:
+        return False
+    if hasattr(db, "blocks"):
+        blk = db.blocks.find_one({
+            "$or": [
+                {"blocker": user_a, "blocked": user_b},
+                {"blocker": user_b, "blocked": user_a},
+            ]
+        })
+        if blk:
+            return True
+    if doc_a and user_b in (doc_a.get("blocked_users") or []):
+        return True
+    if doc_b and user_a in (doc_b.get("blocked_users") or []):
+        return True
+    return False
+
+
+def _is_dm_muted(recipient: str, sender: str) -> bool:
+    """Memeriksa apakah recipient membisukan sender (tetap boleh mengirim pesan, tanpa notifikasi)."""
+    if not recipient or not sender or not hasattr(db, "mutes"):
+        return False
+    return bool(db.mutes.find_one({"muter": recipient, "muted": sender}))
+
+
+def _can_dm_pair(sender_doc: dict, recipient_doc: dict):
+    """
+    Memvalidasi kebijakan keamanan & privasi antara pengirim dan penerima DM:
+    - Kedua akun wajib aktif (bukan deactivated/suspended).
+    - Tidak saling memblokir (arah mana pun).
+    - Akun privat / dm_policy mengharuskan relasi follow atau kebijakan yang sesuai.
+    Mengembalikan (allowed: bool, error_msg: str).
+    """
+    if not _is_dm_account_active(sender_doc):
+        return False, "Akun Anda sedang dinonaktifkan atau ditangguhkan dan tidak dapat mengirim pesan."
+    if not recipient_doc or not _is_dm_account_active(recipient_doc):
+        return False, "Pengguna tujuan tidak tersedia atau sedang tidak aktif."
+
+    sender_u = sender_doc.get("username")
+    recipient_u = recipient_doc.get("username")
+    if _is_dm_blocked(sender_u, recipient_u, sender_doc, recipient_doc):
+        return False, "Pesan tidak dapat dikirim karena salah satu pengguna telah memblokir akun lainnya."
+
+    dm_policy = str(recipient_doc.get("dm_policy") or "default").strip().lower()
+    if dm_policy == "none":
+        return False, "Pengguna ini menonaktifkan penerimaan pesan langsung."
+    if dm_policy == "followers" and not is_following(sender_u, recipient_u):
+        return False, "Pengguna ini hanya menerima pesan dari pengikutnya."
+    if dm_policy == "following" and not is_following(recipient_u, sender_u):
+        return False, "Pengguna ini hanya menerima pesan dari akun yang diikutinya."
+
+    if recipient_doc.get("is_private"):
+        has_connection = is_following(sender_u, recipient_u) or is_following(recipient_u, sender_u)
+        if not has_connection:
+            return False, "Akun privat hanya menerima pesan dari pengikut atau akun yang terhubung."
+
+    return True, ""
+
+
+def _dm_participant_key(user_a: str, user_b: str) -> str:
+    pair = sorted([str(user_a).strip(), str(user_b).strip()])
+    return f"{pair[0]}::{pair[1]}"
+
+
+def _parse_iso_dt(iso_str: str):
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    try:
+        return datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _within_dm_edit_window(msg_doc: dict) -> bool:
+    created = _parse_iso_dt(msg_doc.get("created_at", ""))
+    if not created:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    elapsed = (datetime.now(timezone.utc) - created).total_seconds()
+    return elapsed <= DM_EDIT_WINDOW_SECONDS
+
+
+def _get_owned_conversation_or_error(conv_id: str, current_username: str):
+    """Memvalidasi format ID, keberadaan percakapan, dan otorisasi keanggotaan percakapan."""
+    if not conv_id or not ObjectId.is_valid(conv_id):
+        return None, (jsonify({"result": "fail", "msg": "Invalid conversation ID format"}), 400)
+    conv_doc = db.conversations.find_one({"_id": ObjectId(conv_id)})
+    if not conv_doc:
+        return None, (jsonify({"result": "fail", "msg": "Conversation not found"}), 404)
+    if current_username not in (conv_doc.get("participants") or []):
+        return None, (jsonify({"result": "fail", "msg": "You do not have access to this conversation"}), 403)
+    return conv_doc, None
+
+
+def _get_visible_last_message(cid: str, current_username: str):
+    """Mengambil pesan terakhir yang belum dihapus untuk current_username pada percakapan cid."""
+    docs = list(
+        db.messages.find({"conversation_id": cid, "deleted_for": {"$ne": current_username}})
+        .sort([("created_at", -1), ("_id", -1)])
+        .limit(1)
+    )
+    return docs[0] if docs else None
+
+
+def _serialize_dm_conversation(conv_doc: dict, current_username: str, users_map: dict = None) -> dict:
+    cid = str(conv_doc["_id"])
+    participants = list(conv_doc.get("participants") or [])
+    other_username = next((p for p in participants if p != current_username), current_username)
+
+    if users_map is not None:
+        me_doc = users_map.get(current_username) or db.users.find_one({"username": current_username}, {"password": 0})
+        other_doc = users_map.get(other_username) or db.users.find_one({"username": other_username}, {"password": 0})
+    else:
+        me_doc = db.users.find_one({"username": current_username}, {"password": 0})
+        other_doc = db.users.find_one({"username": other_username}, {"password": 0})
+
+    unread_count = db.messages.count_documents({
+        "conversation_id": cid,
+        "recipient_id": current_username,
+        "is_read": False,
+        "deleted_for": {"$ne": current_username},
+    })
+
+    can_message, restriction_msg = _can_dm_pair(me_doc or {}, other_doc)
+    is_blocked = _is_dm_blocked(current_username, other_username, me_doc, other_doc)
+
+    # Pastikan preview terbaru tidak menampilkan pesan yang telah dihapus oleh current_username
+    last_visible = _get_visible_last_message(cid, current_username)
+    if last_visible:
+        preview = (last_visible.get("content") or "")[:120]
+        last_at = last_visible.get("created_at", conv_doc.get("last_message_at", ""))
+        last_sender = last_visible.get("sender_id")
+    else:
+        preview = ""
+        last_at = conv_doc.get("created_at", "")
+        last_sender = None
+
+    return {
+        "_id": cid,
+        "participants": participants,
+        "other_user": {
+            "username": other_username,
+            "profile_name": (other_doc or {}).get("profile_name", other_username),
+            "profile_pic_real": (other_doc or {}).get("profile_pic_real", "profile_pics/profile_placeholder.png"),
+            "is_active": _is_dm_account_active(other_doc),
+            "is_private": bool((other_doc or {}).get("is_private", False)),
+        },
+        "last_message_preview": preview,
+        "last_message_sender": last_sender,
+        "last_message_at": last_at,
+        "unread_count": int(unread_count),
+        "is_blocked": bool(is_blocked),
+        "can_message": bool(can_message),
+        "restriction_reason": restriction_msg,
+        "created_at": conv_doc.get("created_at", ""),
+        "updated_at": conv_doc.get("updated_at", ""),
+    }
+
+
+def _serialize_dm_message(msg_doc: dict, current_username: str) -> dict:
+    is_mine = (msg_doc.get("sender_id") == current_username)
+    return {
+        "_id": str(msg_doc["_id"]),
+        "conversation_id": msg_doc.get("conversation_id", ""),
+        "sender_id": msg_doc.get("sender_id", ""),
+        "recipient_id": msg_doc.get("recipient_id", ""),
+        "content": msg_doc.get("content", ""),
+        "reply_to_id": msg_doc.get("reply_to_id"),
+        "reply_to_snapshot": msg_doc.get("reply_to_snapshot"),
+        "is_mine": is_mine,
+        "is_edited": bool(msg_doc.get("is_edited", False)),
+        "edited_at": msg_doc.get("edited_at"),
+        "is_read": bool(msg_doc.get("is_read", False)),
+        "read_at": msg_doc.get("read_at"),
+        "can_edit": bool(is_mine and _within_dm_edit_window(msg_doc)),
+        "created_at": msg_doc.get("created_at", ""),
+        "delivered": True,
+    }
+
+
+@app.route('/messages', methods=['GET'])
+@app.route('/inbox', methods=['GET'])
+@app.route('/messages/<conversation_id>', methods=['GET'])
+def messages_inbox_page(conversation_id=None):
+    """Halaman Inbox & Direct Messaging (desktop split-pane & navigasi mobile)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'_id': False})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    initial_to = (request.args.get('to') or '').strip().lstrip('@')
+    initial_cid = conversation_id or (request.args.get('conversation_id') or '').strip()
+    return render_template(
+        'messages.html',
+        user_info=user_info,
+        current_user=user_info,
+        initial_to=initial_to,
+        initial_conversation_id=initial_cid,
+    )
+
+
+@app.route('/api/messages/unread_count', methods=['GET'])
+def dm_unread_count_api():
+    """Mengembalikan jumlah total pesan langsung belum dibaca milik pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    count = db.messages.count_documents({
+        'recipient_id': current_username,
+        'is_read': False,
+        'deleted_for': {'$ne': current_username},
+    })
+    return jsonify({'result': 'success', 'unread_count': int(count)}), 200
+
+
+@app.route('/api/messages/conversations', methods=['GET'])
+def list_dm_conversations_api():
+    """Mengambil daftar percakapan pengguna diurutkan dari aktivitas terbaru dengan cursor pagination."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    cursor = (request.args.get('cursor') or '').strip()
+    limit_raw = (request.args.get('limit') or '20').strip()
+    try:
+        limit = max(1, min(int(limit_raw), 50))
+    except ValueError:
+        return jsonify({'result': 'fail', 'msg': 'Invalid limit parameter'}), 400
+
+    query = {'participants': current_username}
+    if cursor:
+        if not ObjectId.is_valid(cursor):
+            return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
+        anchor = db.conversations.find_one({'_id': ObjectId(cursor), 'participants': current_username})
+        if not anchor:
+            return jsonify({'result': 'fail', 'msg': 'Cursor not found'}), 404
+        anchor_ts = anchor.get('last_message_at', '')
+        query = {
+            '$and': [
+                {'participants': current_username},
+                {'$or': [
+                    {'last_message_at': {'$lt': anchor_ts}},
+                    {'last_message_at': anchor_ts, '_id': {'$lt': anchor['_id']}},
+                ]}
+            ]
+        }
+
+    docs = list(db.conversations.find(query).sort([('last_message_at', -1), ('_id', -1)]).limit(limit + 1))
+    has_more = len(docs) > limit
+    docs = docs[:limit]
+
+    all_usernames = {current_username}
+    for d in docs:
+        for p in (d.get('participants') or []):
+            all_usernames.add(p)
+    users_map = {u['username']: u for u in db.users.find({'username': {'$in': list(all_usernames)}}, {'password': 0})}
+
+    conversations = [_serialize_dm_conversation(d, current_username, users_map=users_map) for d in docs]
+    next_cursor = str(docs[-1]['_id']) if has_more else None
+    return jsonify({
+        'result': 'success',
+        'conversations': conversations,
+        'has_more': has_more,
+        'next_cursor': next_cursor,
+    }), 200
+
+
+@app.route('/api/messages/conversations', methods=['POST'])
+def create_or_open_dm_conversation_api():
+    """
+    Membuat percakapan 1-ke-1 baru atau membuka percakapan yang sudah ada (mencegah duplikasi).
+    Menegakkan blokir, status akun nonaktif/ditangguhkan, dan aturan akun privat.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    sender_doc = db.users.find_one({'username': current_username}, {'password': 0})
+    if not sender_doc:
+        return jsonify({'result': 'fail', 'msg': 'User profile not found'}), 404
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_recipient = (
+        (json_body.get('recipient') or json_body.get('username') or json_body.get('recipient_username'))
+        if json_body is not None else
+        (request.form.get('recipient') or request.form.get('username') or request.form.get('recipient_username'))
+    )
+    recipient_username = str(raw_recipient or '').strip().lstrip('@')
+    if not recipient_username:
+        return jsonify({'result': 'fail', 'msg': 'Username penerima wajib diisi.'}), 400
+    if recipient_username == current_username:
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak dapat memulai percakapan dengan diri sendiri.'}), 400
+
+    recipient_doc = db.users.find_one({'username': recipient_username}, {'password': 0})
+    if not recipient_doc:
+        return jsonify({'result': 'fail', 'msg': 'Pengguna tujuan tidak ditemukan.'}), 404
+
+    pkey = _dm_participant_key(current_username, recipient_username)
+    existing = db.conversations.find_one({'participant_key': pkey})
+    if existing:
+        return jsonify({
+            'result': 'success',
+            'msg': 'Percakapan ditemukan.',
+            'created': False,
+            'conversation': _serialize_dm_conversation(existing, current_username),
+        }), 200
+
+    # Untuk percakapan baru, tegakkan aturan keamanan & privasi secara ketat
+    allowed, reason_msg = _can_dm_pair(sender_doc, recipient_doc)
+    if not allowed:
+        return jsonify({'result': 'fail', 'msg': reason_msg}), 403
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conv_doc = {
+        'participants': sorted([current_username, recipient_username]),
+        'participant_key': pkey,
+        'last_message_id': None,
+        'last_message_preview': '',
+        'last_message_sender': None,
+        'last_message_at': now_iso,
+        'created_by': current_username,
+        'created_at': now_iso,
+        'updated_at': now_iso,
+    }
+    try:
+        res = db.conversations.insert_one(conv_doc)
+        conv_doc['_id'] = res.inserted_id
+        status_code = 201
+        created_flag = True
+    except DuplicateKeyError:
+        conv_doc = db.conversations.find_one({'participant_key': pkey})
+        status_code = 200
+        created_flag = False
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Percakapan siap digunakan.',
+        'created': created_flag,
+        'conversation': _serialize_dm_conversation(conv_doc, current_username),
+    }), status_code
+
+
+@app.route('/api/messages/conversations/<conversation_id>', methods=['GET'])
+def get_single_dm_conversation_api(conversation_id):
+    """Mengambil detail satu percakapan milik pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    conv_doc, err_resp = _get_owned_conversation_or_error(conversation_id, current_username)
+    if err_resp:
+        return err_resp
+
+    return jsonify({
+        'result': 'success',
+        'conversation': _serialize_dm_conversation(conv_doc, current_username),
+    }), 200
+
+
+@app.route('/api/messages/conversations/<conversation_id>/messages', methods=['GET'])
+def list_dm_messages_api(conversation_id):
+    """
+    Mengambil pesan dalam percakapan secara kronologis (oldest -> newest untuk tampilan chat)
+    dengan cursor pagination ke belakang ('cursor' / 'before_id') dan dukungan polling 'after_id'.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    conv_doc, err_resp = _get_owned_conversation_or_error(conversation_id, current_username)
+    if err_resp:
+        return err_resp
+
+    cid = str(conv_doc['_id'])
+    cursor = (request.args.get('cursor') or request.args.get('before_id') or '').strip()
+    after_id = (request.args.get('after_id') or '').strip()
+    limit_raw = (request.args.get('limit') or '30').strip()
+    try:
+        limit = max(1, min(int(limit_raw), 50))
+    except ValueError:
+        return jsonify({'result': 'fail', 'msg': 'Invalid limit parameter'}), 400
+
+    base_filter = {
+        'conversation_id': cid,
+        'deleted_for': {'$ne': current_username},
+    }
+
+    if after_id:
+        if not ObjectId.is_valid(after_id):
+            return jsonify({'result': 'fail', 'msg': 'Invalid after_id parameter'}), 400
+        anchor = db.messages.find_one({'_id': ObjectId(after_id), 'conversation_id': cid})
+        if anchor:
+            query = {
+                '$and': [
+                    base_filter,
+                    {'$or': [
+                        {'created_at': {'$gt': anchor.get('created_at', '')}},
+                        {'created_at': anchor.get('created_at', ''), '_id': {'$gt': anchor['_id']}},
+                    ]}
+                ]
+            }
+        else:
+            query = base_filter
+        docs = list(db.messages.find(query).sort([('created_at', 1), ('_id', 1)]).limit(limit))
+        return jsonify({
+            'result': 'success',
+            'messages': [_serialize_dm_message(m, current_username) for m in docs],
+            'has_more': False,
+            'next_cursor': None,
+        }), 200
+
+    query = base_filter
+    if cursor:
+        if not ObjectId.is_valid(cursor):
+            return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
+        anchor = db.messages.find_one({'_id': ObjectId(cursor), 'conversation_id': cid})
+        if not anchor:
+            return jsonify({'result': 'fail', 'msg': 'Cursor not found'}), 404
+        anchor_ts = anchor.get('created_at', '')
+        query = {
+            '$and': [
+                base_filter,
+                {'$or': [
+                    {'created_at': {'$lt': anchor_ts}},
+                    {'created_at': anchor_ts, '_id': {'$lt': anchor['_id']}},
+                ]}
+            ]
+        }
+
+    # Ambil terbaru terlebih dahulu untuk slicing efisien, lalu balik ke urutan kronologis
+    docs_desc = list(db.messages.find(query).sort([('created_at', -1), ('_id', -1)]).limit(limit + 1))
+    has_more = len(docs_desc) > limit
+    docs_desc = docs_desc[:limit]
+    docs_chrono = list(reversed(docs_desc))
+    next_cursor = str(docs_chrono[0]['_id']) if (has_more and docs_chrono) else None
+
+    return jsonify({
+        'result': 'success',
+        'messages': [_serialize_dm_message(m, current_username) for m in docs_chrono],
+        'has_more': has_more,
+        'next_cursor': next_cursor,
+        'conversation': _serialize_dm_conversation(conv_doc, current_username),
+    }), 200
+
+
+@app.route('/api/messages/conversations/<conversation_id>/messages', methods=['POST'])
+def send_dm_message_api(conversation_id):
+    """Mengirim pesan teks baru (dengan dukungan reply_to_id) pada percakapan terautentikasi."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    conv_doc, err_resp = _get_owned_conversation_or_error(conversation_id, current_username)
+    if err_resp:
+        return err_resp
+
+    cid = str(conv_doc['_id'])
+    participants = list(conv_doc.get('participants') or [])
+    recipient_username = next((p for p in participants if p != current_username), None)
+    if not recipient_username:
+        return jsonify({'result': 'fail', 'msg': 'Invalid conversation participants'}), 400
+
+    sender_doc = db.users.find_one({'username': current_username}, {'password': 0})
+    recipient_doc = db.users.find_one({'username': recipient_username}, {'password': 0})
+    allowed, reason_msg = _can_dm_pair(sender_doc or {}, recipient_doc)
+    if not allowed:
+        return jsonify({'result': 'fail', 'msg': reason_msg}), 403
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_content = json_body.get('content') if json_body is not None else (request.form.get('content') or request.form.get('message'))
+    raw_reply_id = json_body.get('reply_to_id') if json_body is not None else request.form.get('reply_to_id')
+
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return jsonify({'result': 'fail', 'msg': 'Isi pesan tidak boleh kosong.'}), 400
+    content = raw_content.strip()
+    if len(content) > DM_MAX_MESSAGE_LENGTH:
+        return jsonify({'result': 'fail', 'msg': f'Panjang pesan maksimal {DM_MAX_MESSAGE_LENGTH} karakter.'}), 400
+
+    reply_to_id = None
+    reply_snapshot = None
+    if raw_reply_id is not None and str(raw_reply_id).strip():
+        clean_rid = str(raw_reply_id).strip()
+        if not ObjectId.is_valid(clean_rid):
+            return jsonify({'result': 'fail', 'msg': 'Format reply_to_id tidak valid.'}), 400
+        target_reply = db.messages.find_one({'_id': ObjectId(clean_rid), 'conversation_id': cid})
+        if not target_reply or current_username in (target_reply.get('deleted_for') or []):
+            return jsonify({'result': 'fail', 'msg': 'Pesan yang dibalas tidak ditemukan dalam percakapan ini.'}), 404
+        reply_to_id = clean_rid
+        reply_snapshot = {
+            '_id': clean_rid,
+            'sender_id': target_reply.get('sender_id', ''),
+            'content': (target_reply.get('content') or '')[:120],
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    msg_doc = {
+        'conversation_id': cid,
+        'sender_id': current_username,
+        'recipient_id': recipient_username,
+        'content': content,
+        'reply_to_id': reply_to_id,
+        'reply_to_snapshot': reply_snapshot,
+        'is_edited': False,
+        'edited_at': None,
+        'deleted_for': [],
+        'is_read': False,
+        'read_at': None,
+        'created_at': now_iso,
+    }
+    res = db.messages.insert_one(msg_doc)
+    msg_doc['_id'] = res.inserted_id
+    mid_str = str(res.inserted_id)
+
+    db.conversations.update_one(
+        {'_id': conv_doc['_id']},
+        {'$set': {
+            'last_message_id': mid_str,
+            'last_message_preview': content[:160],
+            'last_message_sender': current_username,
+            'last_message_at': now_iso,
+            'updated_at': now_iso,
+        }}
+    )
+
+    # Notifikasi DM terdeduplikasi per percakapan (hanya jika penerima tidak membisukan pengirim)
+    if not _is_dm_muted(recipient_username, current_username):
+        create_notification(
+            recipient=recipient_username,
+            actor=current_username,
+            notif_type='direct_message',
+            conversation_id=cid,
+            message=f"mengirim pesan: {content[:50]}{'...' if len(content) > 50 else ''}"
+        )
+
+    serialized = _serialize_dm_message(msg_doc, current_username)
+    _emit_dm_realtime_event('dm_message_sent', {'conversation_id': cid, 'message': serialized})
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Pesan berhasil dikirim.',
+        'message': serialized,
+    }), 201
+
+
+@app.route('/api/messages/conversations/<conversation_id>/read', methods=['POST'])
+def mark_dm_conversation_read_api(conversation_id):
+    """Menandai seluruh pesan masuk pada percakapan ini sebagai telah dibaca."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    conv_doc, err_resp = _get_owned_conversation_or_error(conversation_id, current_username)
+    if err_resp:
+        return err_resp
+
+    cid = str(conv_doc['_id'])
+    now_iso = datetime.now(timezone.utc).isoformat()
+    upd = db.messages.update_many(
+        {
+            'conversation_id': cid,
+            'recipient_id': current_username,
+            'is_read': False,
+        },
+        {'$set': {'is_read': True, 'read_at': now_iso}}
+    )
+    mark_dm_notifications_read(current_username, cid)
+
+    total_unread = db.messages.count_documents({
+        'recipient_id': current_username,
+        'is_read': False,
+        'deleted_for': {'$ne': current_username},
+    })
+    _emit_dm_realtime_event('dm_read_receipt', {'conversation_id': cid, 'reader': current_username, 'read_at': now_iso})
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Percakapan ditandai telah dibaca.',
+        'marked_count': int(getattr(upd, 'modified_count', 0)),
+        'unread_count': int(total_unread),
+        'read_at': now_iso,
+    }), 200
+
+
+@app.route('/api/messages/<message_id>', methods=['PUT', 'PATCH', 'POST'])
+@app.route('/api/messages/<message_id>/edit', methods=['POST'])
+def edit_dm_message_api(message_id):
+    """Mengedit isi pesan milik pengirim dalam batas waktu pengeditan yang diizinkan."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not message_id or not ObjectId.is_valid(message_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid message ID format'}), 400
+
+    msg_doc = db.messages.find_one({'_id': ObjectId(message_id)})
+    if not msg_doc or current_username in (msg_doc.get('deleted_for') or []):
+        return jsonify({'result': 'fail', 'msg': 'Message not found'}), 404
+
+    conv_doc, err_resp = _get_owned_conversation_or_error(msg_doc.get('conversation_id'), current_username)
+    if err_resp:
+        return err_resp
+
+    if msg_doc.get('sender_id') != current_username:
+        return jsonify({'result': 'fail', 'msg': 'You can only edit your own messages'}), 403
+
+    sender_doc = db.users.find_one({'username': current_username}, {'password': 0})
+    if not _is_dm_account_active(sender_doc):
+        return jsonify({'result': 'fail', 'msg': 'Akun Anda sedang nonaktif atau ditangguhkan.'}), 403
+
+    if not _within_dm_edit_window(msg_doc):
+        return jsonify({'result': 'fail', 'msg': 'Batas waktu pengeditan pesan telah berakhir.'}), 400
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_content = json_body.get('content') if json_body is not None else request.form.get('content')
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return jsonify({'result': 'fail', 'msg': 'Isi pesan tidak boleh kosong.'}), 400
+    new_content = raw_content.strip()
+    if len(new_content) > DM_MAX_MESSAGE_LENGTH:
+        return jsonify({'result': 'fail', 'msg': f'Panjang pesan maksimal {DM_MAX_MESSAGE_LENGTH} karakter.'}), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db.messages.update_one(
+        {'_id': msg_doc['_id']},
+        {'$set': {'content': new_content, 'is_edited': True, 'edited_at': now_iso}}
+    )
+    if conv_doc.get('last_message_id') == str(msg_doc['_id']):
+        db.conversations.update_one(
+            {'_id': conv_doc['_id']},
+            {'$set': {'last_message_preview': new_content[:160], 'updated_at': now_iso}}
+        )
+
+    updated = db.messages.find_one({'_id': msg_doc['_id']}) or {**msg_doc, 'content': new_content, 'is_edited': True, 'edited_at': now_iso}
+    serialized = _serialize_dm_message(updated, current_username)
+    _emit_dm_realtime_event('dm_message_edited', {'conversation_id': str(conv_doc['_id']), 'message': serialized})
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Pesan berhasil diperbarui.',
+        'message': serialized,
+    }), 200
+
+
+@app.route('/api/messages/<message_id>', methods=['DELETE'])
+@app.route('/api/messages/<message_id>/delete', methods=['POST'])
+def delete_dm_message_for_self_api(message_id):
+    """Menghapus pesan hanya untuk pengguna aktif (delete for yourself) secara aman."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not message_id or not ObjectId.is_valid(message_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid message ID format'}), 400
+
+    msg_doc = db.messages.find_one({'_id': ObjectId(message_id)})
+    if not msg_doc:
+        return jsonify({'result': 'fail', 'msg': 'Message not found'}), 404
+
+    conv_doc, err_resp = _get_owned_conversation_or_error(msg_doc.get('conversation_id'), current_username)
+    if err_resp:
+        return err_resp
+
+    db.messages.update_one(
+        {'_id': msg_doc['_id']},
+        {'$addToSet': {'deleted_for': current_username}}
+    )
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Pesan dihapus untuk Anda.',
+        'message_id': str(msg_doc['_id']),
+        'conversation_id': str(conv_doc['_id']),
+    }), 200
 
 
 if __name__ == "__main__":

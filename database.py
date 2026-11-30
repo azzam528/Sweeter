@@ -108,6 +108,14 @@ def init_indexes():
         db.community_requests.create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
         # 30. Compound index postingan komunitas
         db.posts.create_index([("community_id", 1), ("date", -1)])
+        # 31. Index untuk Direct Messaging (conversations, messages) & Safety (blocks, mutes)
+        db.conversations.create_index([("participant_key", 1)], unique=True)
+        db.conversations.create_index([("participants", 1), ("last_message_at", -1)])
+        db.messages.create_index([("conversation_id", 1), ("created_at", -1), ("_id", -1)])
+        db.messages.create_index([("conversation_id", 1), ("recipient_id", 1), ("is_read", 1)])
+        db.messages.create_index([("recipient_id", 1), ("is_read", 1)])
+        db.blocks.create_index([("blocker", 1), ("blocked", 1)], unique=True)
+        db.mutes.create_index([("muter", 1), ("muted", 1)], unique=True)
     except Exception as e:
         print(f"Warning saat inisialisasi index MongoDB: {e}")
 

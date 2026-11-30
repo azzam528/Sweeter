@@ -152,6 +152,13 @@
           <span class="material-symbols-outlined text-[22px]">groups</span>
           <span class="font-label-md text-label-md">Communities</span>
         </a>
+        <a class="flex items-center justify-between px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/messages">
+          <div class="flex items-center gap-space-md">
+            <span class="material-symbols-outlined text-[22px]">mail</span>
+            <span class="font-label-md text-label-md">Messages</span>
+          </div>
+          <span id="nav-dm-unread-badge" class="hidden bg-primary-container text-on-primary text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
+        </a>
         <a aria-current="page" class="flex items-center gap-space-md px-space-md py-space-sm rounded-full transition-all {% if status %}bg-secondary-container text-on-secondary-container font-semibold{% else %}text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface{% endif %} no-underline" href="/user/{{ (current_user.username if current_user else user_info.username) | e }}">
           <span class="material-symbols-outlined text-[22px]">person</span>
           <span class="font-label-md text-label-md">Profile</span>
@@ -236,7 +243,13 @@
                   Edit Profile
                 </button>
                 {% else %}
-                <!-- Other user's profile: Follow / Following button -->
+                <!-- Other user's profile: Message + Follow / Following button -->
+                <a href="/messages?to={{ user_info.username | urlencode }}"
+                   id="profile-message-btn"
+                   class="px-3.5 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-md text-label-md transition-all duration-150 shadow-sm border border-outline-variant/60 no-underline flex items-center gap-1.5">
+                  <span class="material-symbols-outlined text-[18px]">mail</span>
+                  <span>Message</span>
+                </a>
                 {% if is_following %}
                 <button id="follow-btn"
                         data-username="{{ user_info.username | e }}"
