@@ -407,6 +407,13 @@ function render_post_card(post, isStitch) {
             <span class="material-symbols-outlined text-[18px]">delete</span>
           </button>
         </div>`;
+      } else {
+        owner_actions = `
+        <div class="flex items-center gap-space-xs text-on-surface-variant">
+          <button type="button" onclick="open_report_modal('post', '${target_post_id}', '${username_escaped}')" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-primary border-0 bg-transparent cursor-pointer" title="Laporkan Postingan">
+            <span class="material-symbols-outlined text-[18px]">flag</span>
+          </button>
+        </div>`;
       }
     }
 
@@ -555,6 +562,11 @@ function render_post_card(post, isStitch) {
         <div class="media-right">
           <button type="button" class="button is-small is-white" onclick="open_edit_post('${post['_id']}')" title="Edit"><i class="fa fa-pencil"></i></button>
           <button type="button" class="button is-small is-white has-text-danger" onclick="delete_post('${post['_id']}')" title="Hapus"><i class="fa fa-trash"></i></button>
+        </div>`;
+      } else {
+        owner_actions_bulma = `
+        <div class="media-right">
+          <button type="button" class="button is-small is-white has-text-grey" onclick="open_report_modal('post', '${target_post_id}', '${username_escaped}')" title="Laporkan Postingan"><i class="fa fa-flag"></i></button>
         </div>`;
       }
     }
@@ -1062,6 +1074,12 @@ function render_comment_nodes(nodes, post_id, depth) {
             <span class="icon is-small"><i class="fa fa-trash"></i></span>&nbsp;<span>Delete</span>
           </a>
         `;
+      } else {
+        actions_html += `
+          <a class="level-item has-text-grey btn-action-report is-size-7" onclick="open_report_modal('comment', '${node._id}', '${escapeHtml(node.username)}')">
+            <span class="icon is-small"><i class="fa fa-flag"></i></span>&nbsp;<span>Report</span>
+          </a>
+        `;
       }
     }
 
@@ -1084,6 +1102,12 @@ function render_comment_nodes(nodes, post_id, depth) {
           stitch_actions += `
             <button class="text-error hover:underline transition-colors font-medium cursor-pointer border-0 bg-transparent p-0 flex items-center gap-1 btn-action-delete text-[12px] ml-3" onclick="delete_comment('${post_id}', '${node._id}')">
               <i class="fa fa-trash text-[10px]"></i><span>Delete</span>
+            </button>
+          `;
+        } else {
+          stitch_actions += `
+            <button class="hover:text-primary transition-colors font-medium cursor-pointer border-0 bg-transparent p-0 text-on-surface-variant flex items-center gap-1 btn-action-report text-[12px] ml-3" onclick="open_report_modal('comment', '${node._id}', '${escapeHtml(node.username)}')">
+              <i class="fa fa-flag text-[10px]"></i><span>Report</span>
             </button>
           `;
         }
@@ -1348,6 +1372,11 @@ function toggle_follow(target_username, btnSelector, countSelector) {
 
   if (!$btn.length || !target_username) return;
 
+  if ($btn.attr('data-requested') === 'true') {
+    cancel_follow_request_ui(target_username, btnSelector);
+    return;
+  }
+
   let isFollowing = $btn.attr('data-following') === 'true';
   let endpoint = isFollowing ? '/api/unfollow' : '/api/follow';
 
@@ -1362,9 +1391,15 @@ function toggle_follow(target_username, btnSelector, countSelector) {
     success: function (res) {
       if (res.result === 'success') {
         let nowFollowing = Boolean(res.is_following);
+        let isRequested = Boolean(res.is_requested);
         $btn.attr('data-following', nowFollowing ? 'true' : 'false');
+        $btn.attr('data-requested', isRequested ? 'true' : 'false');
 
-        if (nowFollowing) {
+        if (isRequested) {
+          $btn.removeClass('bg-primary-container text-on-primary hover:bg-primary border-0')
+            .addClass('bg-surface-container-high text-on-surface border border-outline-variant group hover:bg-error-container hover:text-on-error-container')
+            .html('<span class="group-hover:hidden flex items-center gap-1"><span class="material-symbols-outlined text-[16px]">schedule</span> Requested</span><span class="hidden group-hover:inline">Cancel Request</span>');
+        } else if (nowFollowing) {
           $btn.removeClass('bg-primary-container text-on-primary hover:bg-primary border-0')
             .addClass('bg-surface-container-high text-on-surface border border-outline-variant group hover:bg-error-container hover:text-on-error-container')
             .html('<span class="group-hover:hidden">Following</span><span class="hidden group-hover:inline">Unfollow</span>');
@@ -2904,17 +2939,17 @@ function update_autosave_status(state, detail) {
     $el.html('').removeClass('text-error text-primary text-amber-700');
   } else if (state === 'unsaved') {
     $el.html('<span class="w-1.5 h-1.5 rounded-full bg-amber-600 inline-block"></span><span>Perubahan belum disimpan</span>')
-       .removeClass('text-error text-primary').addClass('text-amber-700');
+      .removeClass('text-error text-primary').addClass('text-amber-700');
   } else if (state === 'saving') {
     $el.html('<i class="fa fa-spinner fa-spin text-[11px]"></i><span>Menyimpan...</span>')
-       .removeClass('text-error text-amber-700').addClass('text-primary');
+      .removeClass('text-error text-amber-700').addClass('text-primary');
   } else if (state === 'saved') {
     const timeLabel = detail ? ` · ${escapeHtml(detail)}` : '';
     $el.html(`<span class="w-1.5 h-1.5 rounded-full bg-emerald-600 inline-block"></span><span>Tersimpan${timeLabel}</span>`)
-       .removeClass('text-error text-amber-700').addClass('text-on-surface-variant');
+      .removeClass('text-error text-amber-700').addClass('text-on-surface-variant');
   } else if (state === 'error') {
     $el.html('<span class="material-symbols-outlined text-[14px]">error_outline</span><span>Gagal menyimpan</span> <button type="button" onclick="save_draft_manual()" class="underline border-0 bg-transparent text-error cursor-pointer p-0 font-semibold ml-1">Coba lagi</button>')
-       .removeClass('text-primary text-amber-700').addClass('text-error');
+      .removeClass('text-primary text-amber-700').addClass('text-error');
   }
 }
 
@@ -4512,7 +4547,7 @@ function submit_community_post() {
     success: function (res) {
       $btn.prop('disabled', false).text('Kirim ke Circle');
       $('#comm-post-textarea').val('');
-      window.communityComposerImages.forEach(x => { try { URL.revokeObjectURL(x.url); } catch (e) {} });
+      window.communityComposerImages.forEach(x => { try { URL.revokeObjectURL(x.url); } catch (e) { } });
       window.communityComposerImages = [];
       render_community_composer_previews();
       load_community_posts();

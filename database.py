@@ -270,7 +270,9 @@ def get_suggested_users(current_username: str, limit: int = 5) -> list:
         return []
 
     my_following = set(db.follows.distinct('following', {'follower': current_username}))
-    exclude_users = my_following | {current_username}
+    blocked_related = get_all_blocked_relation_usernames(current_username)
+    muted_users = set(get_muted_usernames(current_username))
+    exclude_users = my_following | {current_username} | blocked_related | muted_users
 
     suggested = []
     seen_usernames = set()
@@ -370,3 +372,124 @@ def get_suggested_users(current_username: str, limit: int = 5) -> list:
             })
 
     return suggested
+
+
+def is_blocked(blocker: str, blocked: str) -> bool:
+    """Memeriksa apakah blocker memblokir blocked."""
+    if not blocker or not blocked:
+        return False
+    return bool(db.blocks.find_one({"blocker": blocker, "blocked": blocked}))
+
+
+def has_block_relation(user_a: str, user_b: str) -> bool:
+    """Memeriksa apakah terdapat relasi block dua arah (A blokir B ATAU B blokir A)."""
+    if not user_a or not user_b:
+        return False
+    if user_a == user_b:
+        return False
+    return bool(db.blocks.find_one({
+        "$or": [
+            {"blocker": user_a, "blocked": user_b},
+            {"blocker": user_b, "blocked": user_a}
+        ]
+    }))
+
+
+def get_blocked_usernames(username: str) -> list:
+    """Mengambil daftar username yang diblokir oleh pengguna."""
+    if not username:
+        return []
+    return db.blocks.distinct("blocked", {"blocker": username})
+
+
+def get_blocking_usernames(username: str) -> list:
+    """Mengambil daftar username yang memblokir pengguna ini."""
+    if not username:
+        return []
+    return db.blocks.distinct("blocker", {"blocked": username})
+
+
+def get_all_blocked_relation_usernames(username: str) -> set:
+    """Mengambil himpunan username yang diblokir ATAU memblokir pengguna ini."""
+    if not username:
+        return set()
+    blocked = set(db.blocks.distinct("blocked", {"blocker": username}))
+    blockers = set(db.blocks.distinct("blocker", {"blocked": username}))
+    return blocked | blockers
+
+
+def is_muted(muter: str, muted: str) -> bool:
+    """Memeriksa apakah muter telah me-mute muted."""
+    if not muter or not muted:
+        return False
+    return bool(db.mutes.find_one({"muter": muter, "muted": muted}))
+
+
+def get_muted_usernames(username: str) -> list:
+    """Mengambil daftar username yang di-mute oleh pengguna."""
+    if not username:
+        return []
+    return db.mutes.distinct("muted", {"muter": username})
+
+
+def is_private_account(username: str) -> bool:
+    """Memeriksa apakah akun pengguna diatur sebagai akun privat."""
+    if not username:
+        return False
+    user = db.users.find_one({"username": username}, {"is_private": 1})
+    return bool(user and user.get("is_private") is True)
+
+
+def is_account_deactivated(username: str) -> bool:
+    """Memeriksa apakah akun pengguna sedang dinonaktifkan (deactivated)."""
+    if not username:
+        return False
+    user = db.users.find_one({"username": username}, {"is_deactivated": 1})
+    return bool(user and user.get("is_deactivated") is True)
+
+
+def has_pending_follow_request(requester: str, target: str) -> bool:
+    """Memeriksa apakah ada permintaan follow yang masih berstatus pending."""
+    if not requester or not target:
+        return False
+    return bool(db.follow_requests.find_one({
+        "requester": requester,
+        "target": target,
+        "status": "pending"
+    }))
+
+
+def get_pending_follow_requests_count(target: str) -> int:
+    """Menghitung jumlah permintaan follow pending untuk target pengguna."""
+    if not target:
+        return 0
+    return db.follow_requests.count_documents({
+        "target": target,
+        "status": "pending"
+    })
+
+
+def can_view_user_content(viewer: str, target_author: str) -> bool:
+    """
+    Menentukan apakah viewer berhak melihat konten target_author:
+    1. Viewer adalah pemilik akun itu sendiri -> True
+    2. Terdapat relasi blokir -> False
+    3. Target author berstatus dinonaktifkan (deactivated) -> False
+    4. Target author akun privat -> Hanya jika viewer adalah follower yang disetujui
+    5. Target author akun publik -> True
+    """
+    if not target_author:
+        return False
+    if viewer and viewer == target_author:
+        return True
+    if viewer and has_block_relation(viewer, target_author):
+        return False
+    if is_account_deactivated(target_author):
+        return False
+    if is_private_account(target_author):
+        if not viewer:
+            return False
+        return is_following(viewer, target_author)
+    return True
+
+

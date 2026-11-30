@@ -39,6 +39,18 @@ from database import (
     extract_hashtags,
     get_trending_hashtags,
     get_suggested_users,
+    is_blocked,
+    has_block_relation,
+    get_blocked_usernames,
+    get_blocking_usernames,
+    get_all_blocked_relation_usernames,
+    is_muted,
+    get_muted_usernames,
+    is_private_account,
+    is_account_deactivated,
+    has_pending_follow_request,
+    get_pending_follow_requests_count,
+    can_view_user_content,
 )
 from notifications import (
     create_notification,
@@ -109,7 +121,7 @@ app.config["SECRET_KEY"] = SECRET_KEY
 def get_current_user_from_token():
     """
     Mengambil dan memvalidasi token JWT dari cookie 'mytoken'.
-    Mengembalikan payload dict jika valid, atau None jika tidak valid/kadaluarsa/hilang.
+    Mengembalikan payload dict jika valid, atau None jika tidak valid/kadaluarsa/hilang/suspended/deactivated/token_version mismatch.
     """
     token_receive = request.cookies.get('mytoken')
     if not token_receive:
@@ -120,9 +132,49 @@ def get_current_user_from_token():
             SECRET_KEY,
             algorithms=['HS256']
         )
+        username = payload.get('id')
+        if username:
+            user_doc = db.users.find_one(
+                {'username': username},
+                {'is_suspended': 1, 'is_deactivated': 1, 'token_version': 1}
+            )
+            if not user_doc:
+                return None
+            if user_doc.get('is_suspended') is True:
+                return None
+            if user_doc.get('is_deactivated') is True:
+                return None
+            token_ver = payload.get('token_version')
+            if token_ver is not None and token_ver < user_doc.get('token_version', 1):
+                return None
         return payload
     except (jwt.ExpiredSignatureError, jwt.exceptions.PyJWTError, Exception):
         return None
+
+
+ADMIN_USERS_ENV = os.getenv("ADMIN_USERS", "admin").lower()
+ADMIN_USERNAMES = {u.strip() for u in ADMIN_USERS_ENV.split(",") if u.strip()}
+
+
+def is_admin_user(username: str) -> bool:
+    """
+    Memeriksa otorisasi platform administrator secara aman pada sisi server:
+    1. Konfigurasi env var ADMIN_USERS (misal: 'admin,azzam')
+    2. Flag database: is_admin: True atau role: 'admin' pada koleksi db.users
+    Tidak pernah mempercayai parameter input atau klaim sepihak dari frontend.
+    """
+    if not username or not isinstance(username, str):
+        return False
+    username_clean = username.strip()
+    if username_clean.lower() in ADMIN_USERNAMES:
+        return True
+    user_doc = db.users.find_one(
+        {"username": username_clean},
+        {"is_admin": 1, "role": 1, "is_suspended": 1}
+    )
+    if not user_doc or user_doc.get("is_suspended") is True:
+        return False
+    return bool(user_doc.get("is_admin") is True or user_doc.get("role") == "admin")
 
 
 # Lanjutkan dengan seluruh route lama kamu di bawah ini.
@@ -193,8 +245,25 @@ def user(username):
             return render_template('404.html', username=username, current_user=current_user), 404
 
         status = (username == current_username)
-        post_count = db.posts.count_documents({'username': username})
+        is_blocked_by_me = is_blocked(current_username, username) if not status else False
+        is_blocking_me = is_blocked(username, current_username) if not status else False
+        is_muted_by_me = is_muted(current_username, username) if not status else False
+        is_admin = is_admin_user(current_username)
+        is_deactivated = bool(user_info.get('is_deactivated'))
+
+        # Jika akun target dinonaktifkan dan bukan pemilik sendiri atau admin, isolasi akses
+        if is_deactivated and not status and not is_admin:
+            return render_template('404.html', username=username, current_user=current_user), 404
+
         is_following = bool(db.follows.find_one({'follower': current_username, 'following': username}))
+        has_requested = bool(db.follow_requests.find_one({'requester': current_username, 'target': username, 'status': 'pending'})) if not status else False
+        is_private = bool(user_info.get('is_private'))
+        is_private_locked = bool(is_private and not status and not is_following)
+
+        show_follow_counts = bool(user_info.get('show_follow_counts', True))
+        show_bio = bool(user_info.get('show_bio', True))
+
+        post_count = 0 if (is_blocked_by_me or is_blocking_me or is_deactivated) else db.posts.count_documents({'username': username})
         follower_count = db.follows.count_documents({'following': username})
         following_count = db.follows.count_documents({'follower': username})
         return render_template(
@@ -204,8 +273,17 @@ def user(username):
             status=status,
             post_count=post_count,
             is_following=is_following,
+            has_requested=has_requested,
+            is_private=is_private,
+            is_private_locked=is_private_locked,
+            show_follow_counts=show_follow_counts,
+            show_bio=show_bio,
             follower_count=follower_count,
-            following_count=following_count
+            following_count=following_count,
+            is_blocked_by_me=is_blocked_by_me,
+            is_blocking_me=is_blocking_me,
+            is_muted_by_me=is_muted_by_me,
+            is_admin=is_admin
         )
     except (jwt.ExpiredSignatureError, jwt.exceptions.PyJWTError):
         return redirect(url_for('home'))
@@ -255,8 +333,27 @@ def sign_in():
         }
     )
     if result:
+        if result.get("is_suspended") is True:
+            return jsonify(
+                {
+                    "result": "fail",
+                    "msg": "Akun Anda telah ditangguhkan (suspended) oleh administrator karena pelanggaran aturan komunitas.",
+                }
+            ), 403
+
+        # Jika akun sebelumnya dinonaktifkan sementara (deactivated), aktifkan kembali secara otomatis
+        was_reactivated = False
+        if result.get("is_deactivated") is True:
+            db.users.update_one(
+                {"username": username_receive},
+                {"$set": {"is_deactivated": False, "deactivated_at": None}}
+            )
+            was_reactivated = True
+
+        token_ver = result.get('token_version', 1)
         payload = {
             "id": username_receive,
+            "token_version": token_ver,
             # token berlaku 24 jam (menggunakan datetime timezone UTC standar)
             "exp": datetime.now(timezone.utc) + timedelta(seconds=60 * 60 * 24),
         }
@@ -266,6 +363,8 @@ def sign_in():
             {
                 "result": "success",
                 "token": token,
+                "was_reactivated": was_reactivated,
+                "msg": "Welcome back! Your account has been reactivated." if was_reactivated else "Sign in successful"
             }
         )
         # Menetapkan cookie di response dengan SameSite=Lax dan secure sesuai environment
@@ -300,13 +399,22 @@ def sign_up():
     username_receive = request.form['username_give']
     password_receive = request.form['password_give']
     password_hash = hashlib.sha256(password_receive.encode('utf-8')).hexdigest()
+    now_iso = datetime.now(timezone.utc).isoformat()
     doc = {
         "username": username_receive,                               # id
         "password": password_hash,                                  # password
         "profile_name": username_receive,                           # user's name is set to their id by default
         "profile_pic": "",                                          # profile image file name
         "profile_pic_real": "profile_pics/profile_placeholder.png", # a default profile image
-        "profile_info": ""                                          # a profile description
+        "profile_info": "",                                         # a profile description
+        "email": "",
+        "is_private": False,
+        "show_follow_counts": True,
+        "show_bio": True,
+        "default_post_privacy": "public",
+        "is_deactivated": False,
+        "token_version": 1,
+        "created_at": now_iso
     }
     db.users.insert_one(doc)
     return jsonify({'result': 'success'})
@@ -606,17 +714,55 @@ def _get_user_joined_community_ids(username: str) -> list:
 
 def _user_can_access_post(post_doc: dict, current_username: str = None) -> bool:
     """
-    Memastikan postingan dari komunitas private tidak dapat diakses non-anggota.
-    Postingan publik dan komunitas public selalu dapat diakses.
+    Memastikan postingan dapat diakses oleh current_username:
+    1. Pemilik postingan (author) selalu berhak mengakses postingannya sendiri.
+    2. Postingan dari akun yang memiliki relasi block (diblokir atau memblokir) tidak dapat diakses.
+    3. Postingan dari akun yang dinonaktifkan (deactivated) tidak dapat diakses.
+    4. Post privacy:
+       - 'private': hanya pemilik postingan yang boleh mengakses.
+       - 'followers': hanya author dan follower yang disetujui (is_following).
+       - 'public': dapat diakses publik (asalkan akun author bukan akun privat).
+    5. Account privacy: jika akun author adalah akun privat, hanya author dan follower yang disetujui.
+    6. Community privacy: jika post berada dalam komunitas private, hanya anggota komunitas yang dapat mengakses.
     """
     if not post_doc:
         return False
-    if post_doc.get("community_visibility") != "private":
+
+    post_author = post_doc.get("username")
+    # Pemilik postingan selalu berhak mengakses kontennya sendiri
+    if current_username and post_author == current_username:
         return True
-    cid = post_doc.get("community_id")
-    if not cid or not current_username:
+
+    # Isolasi relasi block dua arah
+    if current_username and post_author:
+        if has_block_relation(current_username, post_author):
+            return False
+
+    # Isolasi akun author yang dinonaktifkan
+    if is_account_deactivated(post_author):
         return False
-    return _is_community_member(str(cid), current_username)
+
+    # Pemeriksaan Privasi Postingan
+    post_privacy = post_doc.get("privacy", "public")
+    if post_privacy == "private":
+        return False
+    elif post_privacy == "followers":
+        if not current_username or not is_following(current_username, post_author):
+            return False
+
+    # Pemeriksaan Privasi Akun Pembuat Postingan
+    if is_private_account(post_author):
+        if not current_username or not is_following(current_username, post_author):
+            return False
+
+    # Pemeriksaan Privasi Komunitas
+    if post_doc.get("community_visibility") == "private":
+        cid = post_doc.get("community_id")
+        if not cid or not current_username:
+            return False
+        return _is_community_member(str(cid), current_username)
+
+    return True
 
 
 def _private_post_visibility_filter(current_username: str = None) -> dict:
@@ -632,7 +778,7 @@ def _private_post_visibility_filter(current_username: str = None) -> dict:
     return {"community_visibility": {"$ne": "private"}}
 
 
-def _create_published_post(user_info: dict, comment_text: str, date_str: str = None, images_list: list = None, community: dict = None) -> dict:
+def _create_published_post(user_info: dict, comment_text: str, date_str: str = None, images_list: list = None, community: dict = None, privacy: str = 'public') -> dict:
     """
     Helper terpusat untuk memvalidasi dan membuat dokumen postingan publik/komunitas di db.posts.
     Digunakan bersama oleh POST /posting, POST /api/communities/<id>/posts, dan POST /api/drafts/<draft_id>/publish.
@@ -649,6 +795,7 @@ def _create_published_post(user_info: dict, comment_text: str, date_str: str = N
     if len(images_clean) > MAX_POST_IMAGES_COUNT:
         raise ValueError(f'Maksimal {MAX_POST_IMAGES_COUNT} gambar dalam satu postingan.')
 
+    privacy_clean = privacy if privacy in ('public', 'followers', 'private') else 'public'
     final_date = date_str or datetime.now(timezone.utc).isoformat()
     tags = extract_hashtags(comment_clean)
     doc = {
@@ -659,6 +806,7 @@ def _create_published_post(user_info: dict, comment_text: str, date_str: str = N
         'date': final_date,
         'hashtags': tags,
         'images': images_clean,
+        'privacy': privacy_clean,
     }
     if community:
         doc['community_id'] = str(community['_id'])
@@ -691,6 +839,7 @@ def posting():
 
     comment_receive = (request.form.get('comment_give') or request.form.get('comment') or '').strip()
     date_receive = request.form.get('date_give') or datetime.now(timezone.utc).isoformat()
+    privacy_receive = (request.form.get('privacy_give') or request.form.get('privacy') or user_info.get('default_post_privacy') or 'public').strip().lower()
 
     # Cek target komunitas opsional (jika user memposting ke dalam Circle/Community)
     community_id_raw = (request.form.get('community_id') or '').strip()
@@ -751,6 +900,7 @@ def posting():
             date_str=date_receive,
             images_list=saved_images,
             community=target_community,
+            privacy=privacy_receive,
         )
         return jsonify({
             'result': 'success',
@@ -773,7 +923,7 @@ def posting():
         }), 500    
     
     
-def enrich_posts_metadata(posts, current_username):
+def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
     """
     Memperkaya daftar dokumen post dengan:
     1. Batch comments count
@@ -921,6 +1071,41 @@ def enrich_posts_metadata(posts, current_username):
         else:
             post['original_post'] = None
 
+    # Filter konsistensi visibilitas untuk akun yang diblokir & di-mute
+    if current_username:
+        blocked_related = get_all_blocked_relation_usernames(current_username)
+        muted_users = set(get_muted_usernames(current_username))
+        cleaned_posts = []
+        for post in posts:
+            p_author = post.get('username')
+            # Jika author postingan ini diblokir / memblokir, lewati
+            if p_author in blocked_related:
+                continue
+
+            # Jika author di-mute, hanya sembunyikan jika BUKAN sedang melihat profil spesifik author tersebut
+            if p_author in muted_users and p_author != is_profile_view_for:
+                continue
+
+            # Pemeriksaan hak akses postingan (Post Privacy, Account Privacy, Status Deaktif, Komunitas)
+            if not _user_can_access_post(post, current_username):
+                continue
+
+            # Jika merupakan repost, periksa author postingan asli
+            if post.get('post_type') == 'repost':
+                orig_p = post.get('original_post')
+                if orig_p:
+                    orig_author = orig_p.get('username')
+                    if orig_author in blocked_related or (orig_author in muted_users and orig_author != is_profile_view_for):
+                        continue
+            # Jika merupakan quote, samarkan konten asli jika author asli diblokir
+            elif post.get('post_type') == 'quote':
+                orig_p = post.get('original_post')
+                if orig_p and orig_p.get('username') in blocked_related:
+                    post['original_post'] = {'_id': orig_p.get('_id'), 'is_deleted': True}
+
+            cleaned_posts.append(post)
+        posts = cleaned_posts
+
     return posts
 
 
@@ -949,7 +1134,7 @@ def get_posts():
         return jsonify({'result': 'fail', 'msg': 'Session expired or invalid'}), 401
 
     # 1. Parsing & validasi parameter
-    username_receive = request.args.get('username_give', '').strip()
+    username_receive = (request.args.get('username_give') or request.args.get('username') or '').strip()
     tab = request.args.get('tab', '').lower().strip()
     cursor = request.args.get('cursor', '').strip()
     limit_raw = request.args.get('limit', '20').strip()
@@ -963,17 +1148,82 @@ def get_posts():
 
     # 2. Penentuan filter pengguna (Author Filter) & perlindungan privasi komunitas private
     visibility_filter = _private_post_visibility_filter(current_username)
+    blocked_related = get_all_blocked_relation_usernames(current_username)
+    muted_users = set(get_muted_usernames(current_username))
+    excluded_authors = blocked_related | muted_users
+
     if username_receive:
-        # Mode Profil: hanya postingan milik pengguna yang diminta (tanpa membocorkan post komunitas private)
-        query = {'$and': [{'username': username_receive}, visibility_filter]}
+        # Mode Profil: jika terdapat relasi block, isolasi postingan (jangan tampilkan)
+        if has_block_relation(current_username, username_receive):
+            return jsonify({
+                'result': 'success',
+                'msg': 'Postingan tidak tersedia karena pembatasan blokir',
+                'posts': [],
+                'next_cursor': None,
+                'has_more': False,
+                'tab': 'profile'
+            }), 200
+
+        # Jika akun author dinonaktifkan (deactivated)
+        if is_account_deactivated(username_receive):
+            return jsonify({
+                'result': 'success',
+                'msg': 'Akun ini sedang dinonaktifkan',
+                'posts': [],
+                'next_cursor': None,
+                'has_more': False,
+                'tab': 'profile'
+            }), 200
+
+        # Jika akun privat dan bukan milik sendiri dan belum menjadi follower yang disetujui
+        if is_private_account(username_receive) and (current_username != username_receive) and not is_following(current_username, username_receive):
+            return jsonify({
+                'result': 'success',
+                'msg': 'Akun ini bersifat privat. Ikuti akun ini untuk melihat postingannya.',
+                'posts': [],
+                'is_private_locked': True,
+                'next_cursor': None,
+                'has_more': False,
+                'tab': 'profile'
+            }), 200
+
+        # Jika melihat profil orang lain (sebagai follower): jangan tampilkan postingan 'private' milik mereka
+        if current_username != username_receive:
+            query = {
+                '$and': [
+                    {'username': username_receive},
+                    {'$or': [
+                        {'privacy': {'$in': ['public', 'followers']}},
+                        {'privacy': {'$exists': False}}
+                    ]},
+                    visibility_filter
+                ]
+            }
+        else:
+            query = {'$and': [{'username': username_receive}, visibility_filter]}
     elif tab in ['following', 'timeline']:
-        # Mode Personalized Timeline: postingan diri sendiri + akun yang diikuti
+        # Mode Personalized Timeline: postingan diri sendiri + akun yang diikuti (tanpa yang diblokir, dimute, atau dinonaktifkan)
+        deactivated_users = set(db.users.distinct('username', {'is_deactivated': True}))
         following_users = db.follows.distinct('following', {'follower': current_username})
-        allowed_authors = [current_username] + following_users
-        query = {'$and': [{'username': {'$in': allowed_authors}}, visibility_filter]}
+        allowed_authors = [u for u in ([current_username] + following_users) if u not in (excluded_authors | deactivated_users)]
+        timeline_privacy_filter = {
+            '$or': [
+                {'username': current_username},
+                {'privacy': {'$in': ['public', 'followers']}},
+                {'privacy': {'$exists': False}}
+            ]
+        }
+        query = {'$and': [{'username': {'$in': allowed_authors}}, timeline_privacy_filter, visibility_filter]}
     else:
-        # Mode Explore / All / Default: postingan publik (dan komunitas private yang diikuti)
-        query = visibility_filter
+        # Mode Explore / All / Default: postingan publik (tanpa akun diblokir/dimute, bukan akun privat, bukan followers-only, bukan deactivated)
+        private_users = set(db.users.distinct('username', {'is_private': True}))
+        deactivated_users = set(db.users.distinct('username', {'is_deactivated': True}))
+        explore_excluded = excluded_authors | private_users | deactivated_users
+        public_privacy_filter = {'$or': [{'privacy': 'public'}, {'privacy': {'$exists': False}}]}
+        if explore_excluded:
+            query = {'$and': [{'username': {'$nin': list(explore_excluded)}}, public_privacy_filter, visibility_filter]}
+        else:
+            query = {'$and': [public_privacy_filter, visibility_filter]}
 
     # 3. Penanganan Cursor Pagination (Keyset Pagination)
     if cursor:
@@ -1006,7 +1256,7 @@ def get_posts():
     posts = list(db.posts.find(query).sort([('date', -1), ('_id', -1)]).limit(limit))
 
     # 5. Memperkaya metadata postingan tanpa N+1 query loop
-    posts = enrich_posts_metadata(posts, current_username)
+    posts = enrich_posts_metadata(posts, current_username, is_profile_view_for=username_receive)
 
     has_more = (len(posts) == limit)
     next_cursor = str(posts[-1]['_id']) if has_more else None
@@ -1017,6 +1267,7 @@ def get_posts():
         'posts': posts,
         'next_cursor': next_cursor,
         'has_more': has_more,
+        'is_private_locked': False,
         'tab': tab if not username_receive else 'profile'
     }), 200    
     
@@ -1148,7 +1399,13 @@ def create_comment():
     if not _user_can_access_post(target_post, username):
         return jsonify({
             'result': 'fail',
-            'msg': 'Anda tidak memiliki akses ke postingan komunitas privat ini.'
+            'msg': 'Anda tidak memiliki akses ke postingan ini.'
+        }), 403
+
+    if has_block_relation(username, target_post.get('username')):
+        return jsonify({
+            'result': 'fail',
+            'msg': 'Cannot comment on this post due to block restrictions'
         }), 403
 
     # 2. Validasi konten komentar
@@ -1186,6 +1443,12 @@ def create_comment():
                 'result': 'fail',
                 'msg': 'Parent comment does not belong to the specified post'
             }), 400
+
+        if has_block_relation(username, parent_comment.get('username')):
+            return jsonify({
+                'result': 'fail',
+                'msg': 'Cannot reply to this comment due to block restrictions'
+            }), 403
 
         parent_comment_id = str(parent_comment['_id'])
 
@@ -1282,10 +1545,13 @@ def get_comments():
             'msg': 'Anda tidak memiliki akses ke postingan komunitas privat ini.'
         }), 403
 
-    # 2. Ambil komentar terurut ascending berdasarkan waktu pembuatan
+    # 2. Ambil komentar terurut ascending berdasarkan waktu pembuatan (sembunyikan dari pengguna yang diblokir)
+    blocked_related = get_all_blocked_relation_usernames(current_user) if current_user else set()
     comments_cursor = db.comments.find({'post_id': str(post_id_receive)}).sort('created_at', 1)
     comments_list = []
     for c in comments_cursor:
+        if c.get('username') in blocked_related:
+            continue
         is_deleted = bool(c.get('is_deleted', False))
         is_mine = (c.get('username') == current_user)
         # Sembunyikan konten asli jika komentar telah dihapus (soft delete)
@@ -1450,7 +1716,78 @@ def follow_user(target_username=None):
     if not target_user:
         return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
 
-    # Aturan 3: Cegah duplicate follow (race-safe & idempotent)
+    # Aturan 3: Cegah follow jika terdapat relasi block
+    if has_block_relation(current_username, target):
+        return jsonify({
+            'result': 'fail',
+            'msg': 'Cannot follow this user due to block restrictions'
+        }), 403
+
+    # Aturan 4: Jika target adalah akun privat, alihkan ke sistem Follow Request
+    if target_user.get('is_private') is True:
+        already_following = db.follows.find_one({'follower': current_username, 'following': target})
+        if already_following:
+            follower_count = db.follows.count_documents({'following': target})
+            following_count = db.follows.count_documents({'follower': current_username})
+            return jsonify({
+                'result': 'fail',
+                'msg': 'You are already following this user',
+                'is_following': True,
+                'is_requested': False,
+                'follower_count': follower_count,
+                'following_count': following_count
+            }), 409
+
+        existing_req = db.follow_requests.find_one({
+            'requester': current_username,
+            'target': target,
+            'status': 'pending'
+        })
+        if existing_req:
+            follower_count = db.follows.count_documents({'following': target})
+            following_count = db.follows.count_documents({'follower': current_username})
+            return jsonify({
+                'result': 'fail',
+                'msg': 'Permintaan mengikuti sudah dikirim dan sedang menunggu persetujuan.',
+                'is_following': False,
+                'is_requested': True,
+                'follower_count': follower_count,
+                'following_count': following_count
+            }), 409
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        db.follow_requests.update_one(
+            {'requester': current_username, 'target': target},
+            {
+                '$set': {
+                    'status': 'pending',
+                    'updated_at': now_iso
+                },
+                '$setOnInsert': {
+                    'created_at': now_iso
+                }
+            },
+            upsert=True
+        )
+
+        create_notification(
+            recipient=target,
+            actor=current_username,
+            notif_type='follow_request'
+        )
+
+        follower_count = db.follows.count_documents({'following': target})
+        following_count = db.follows.count_documents({'follower': current_username})
+        return jsonify({
+            'result': 'success',
+            'msg': f'Permintaan mengikuti telah dikirim ke @{target}',
+            'is_following': False,
+            'is_requested': True,
+            'follower_count': follower_count,
+            'following_count': following_count
+        }), 200
+
+    # Aturan 5: Cegah duplicate follow (race-safe & idempotent)
     existing = db.follows.find_one({'follower': current_username, 'following': target})
     if existing:
         follower_count = db.follows.count_documents({'following': target})
@@ -1459,6 +1796,7 @@ def follow_user(target_username=None):
             'result': 'fail',
             'msg': 'You are already following this user',
             'is_following': True,
+            'is_requested': False,
             'follower_count': follower_count,
             'following_count': following_count
         }), 409
@@ -1477,6 +1815,7 @@ def follow_user(target_username=None):
             'result': 'fail',
             'msg': 'You are already following this user',
             'is_following': True,
+            'is_requested': False,
             'follower_count': follower_count,
             'following_count': following_count
         }), 409
@@ -1495,6 +1834,7 @@ def follow_user(target_username=None):
         'result': 'success',
         'msg': f'Successfully followed {target}',
         'is_following': True,
+        'is_requested': False,
         'follower_count': follower_count,
         'following_count': following_count
     }), 200
@@ -1524,8 +1864,9 @@ def unfollow_user(target_username=None):
     if current_username == target:
         return jsonify({'result': 'fail', 'msg': 'You cannot unfollow yourself'}), 400
 
-    # Hapus relasi follow secara aman
+    # Hapus relasi follow secara aman dan batalkan permintaan follow jika ada
     db.follows.delete_one({'follower': current_username, 'following': target})
+    db.follow_requests.delete_many({'requester': current_username, 'target': target})
 
     follower_count = db.follows.count_documents({'following': target})
     following_count = db.follows.count_documents({'follower': current_username})
@@ -1563,6 +1904,8 @@ def follow_status():
         return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
 
     is_following = bool(db.follows.find_one({'follower': current_username, 'following': target}))
+    has_requested = has_pending_follow_request(current_username, target)
+    is_private_val = is_private_account(target)
     follower_count = db.follows.count_documents({'following': target})
     following_count = db.follows.count_documents({'follower': target})
 
@@ -1570,6 +1913,8 @@ def follow_status():
         'result': 'success',
         'target_username': target,
         'is_following': is_following,
+        'is_requested': has_requested,
+        'is_private': is_private_val,
         'follower_count': follower_count,
         'following_count': following_count
     }), 200
@@ -1594,8 +1939,17 @@ def get_user_followers_api(username):
         except Exception:
             current_username = None
 
+    if current_username and has_block_relation(current_username, username):
+        return jsonify({'result': 'fail', 'msg': 'Cannot access followers list due to block restrictions'}), 403
+
+    if target_user.get('is_private') and current_username != username:
+        is_following_target = bool(current_username and is_following(current_username, username))
+        if not is_following_target and not is_admin_user(current_username):
+            return jsonify({'result': 'fail', 'msg': 'This account is private. Follow to view followers.'}), 403
+
+    blocked_related = get_all_blocked_relation_usernames(current_username) if current_username else set()
     follow_docs = list(db.follows.find({'following': username}).sort('created_at', -1))
-    follower_usernames = [d['follower'] for d in follow_docs]
+    follower_usernames = [d['follower'] for d in follow_docs if d['follower'] not in blocked_related]
 
     user_docs = {
         u['username']: u
@@ -1650,8 +2004,17 @@ def get_user_following_api(username):
         except Exception:
             current_username = None
 
+    if current_username and has_block_relation(current_username, username):
+        return jsonify({'result': 'fail', 'msg': 'Cannot access following list due to block restrictions'}), 403
+
+    if target_user.get('is_private') and current_username != username:
+        is_following_target = bool(current_username and is_following(current_username, username))
+        if not is_following_target and not is_admin_user(current_username):
+            return jsonify({'result': 'fail', 'msg': 'This account is private. Follow to view following.'}), 403
+
+    blocked_related = get_all_blocked_relation_usernames(current_username) if current_username else set()
     follow_docs = list(db.follows.find({'follower': username}).sort('created_at', -1))
-    following_usernames = [d['following'] for d in follow_docs]
+    following_usernames = [d['following'] for d in follow_docs if d['following'] not in blocked_related]
 
     user_docs = {
         u['username']: u
@@ -1699,6 +2062,9 @@ def user_followers_page(username):
         if not user_info:
             return render_template('404.html', username=username, current_user=current_user), 404
 
+        if has_block_relation(current_username, username):
+            return redirect(url_for('user', username=username))
+
         follower_count = db.follows.count_documents({'following': username})
         following_count = db.follows.count_documents({'follower': username})
         is_following = bool(db.follows.find_one({'follower': current_username, 'following': username}))
@@ -1729,6 +2095,9 @@ def user_following_page(username):
         if not user_info:
             return render_template('404.html', username=username, current_user=current_user), 404
 
+        if has_block_relation(current_username, username):
+            return redirect(url_for('user', username=username))
+
         follower_count = db.follows.count_documents({'following': username})
         following_count = db.follows.count_documents({'follower': username})
         is_following = bool(db.follows.find_one({'follower': current_username, 'following': username}))
@@ -1745,6 +2114,1634 @@ def user_following_page(username):
         )
     except (jwt.ExpiredSignatureError, jwt.exceptions.PyJWTError):
         return redirect(url_for('home'))  
+
+
+# ==========================================
+# FOLLOW REQUESTS SUBSYSTEM
+# ==========================================
+
+@app.route('/api/follow_requests', methods=['GET'])
+def get_incoming_follow_requests():
+    """
+    Mengambil daftar permintaan follow masuk untuk akun pengguna saat ini (yang berstatus 'pending').
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    req_docs = list(db.follow_requests.find({'target': current_username, 'status': 'pending'}).sort('created_at', -1))
+    requester_names = [r['requester'] for r in req_docs]
+
+    user_docs = {
+        u['username']: u
+        for u in db.users.find({'username': {'$in': requester_names}}, {'password': 0})
+    }
+
+    requests_list = []
+    for r in req_docs:
+        uname = r['requester']
+        u = user_docs.get(uname)
+        requests_list.append({
+            'id': str(r['_id']),
+            'requester': uname,
+            'profile_name': u.get('profile_name', uname) if u else uname,
+            'profile_pic_real': u.get('profile_pic_real', 'profile_pics/profile_placeholder.png') if u else 'profile_pics/profile_placeholder.png',
+            'profile_info': u.get('profile_info', '') if u else '',
+            'created_at': r.get('created_at', '')
+        })
+
+    return jsonify({
+        'result': 'success',
+        'total': len(requests_list),
+        'requests': requests_list,
+        'follow_requests': requests_list
+    }), 200
+
+
+@app.route('/api/follow_requests/<requester_username>/accept', methods=['POST'])
+def accept_follow_request(requester_username):
+    """
+    Menyetujui permintaan follow dari requester_username.
+    Membuat relasi di db.follows dan mengirimkan notifikasi.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    req = db.follow_requests.find_one({
+        'requester': requester_username,
+        'target': current_username,
+        'status': 'pending'
+    })
+    if not req:
+        return jsonify({'result': 'fail', 'msg': 'Permintaan follow tidak ditemukan atau sudah diproses'}), 404
+
+    db.follow_requests.delete_one({'_id': req['_id']})
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        db.follows.insert_one({
+            'follower': requester_username,
+            'following': current_username,
+            'created_at': now_iso
+        })
+    except DuplicateKeyError:
+        pass
+
+    create_notification(
+        recipient=requester_username,
+        actor=current_username,
+        notif_type='follow_request_accepted'
+    )
+
+    follower_count = db.follows.count_documents({'following': current_username})
+    return jsonify({
+        'result': 'success',
+        'msg': f'Permintaan mengikuti dari @{requester_username} telah disetujui',
+        'follower_count': follower_count
+    }), 200
+
+
+@app.route('/api/follow_requests/<requester_username>/reject', methods=['POST'])
+def reject_follow_request(requester_username):
+    """
+    Menolak permintaan follow dari requester_username.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    req = db.follow_requests.find_one({
+        'requester': requester_username,
+        'target': current_username,
+        'status': 'pending'
+    })
+    if not req:
+        return jsonify({'result': 'fail', 'msg': 'Permintaan follow tidak ditemukan atau sudah diproses'}), 404
+
+    db.follow_requests.delete_one({'_id': req['_id']})
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Permintaan mengikuti dari @{requester_username} telah ditolak'
+    }), 200
+
+
+@app.route('/api/follow_requests/<target_username>/cancel', methods=['POST'])
+@app.route('/api/follow_requests/cancel', methods=['POST'])
+def cancel_follow_request(target_username=None):
+    """
+    Membatalkan permintaan follow yang telah dikirim oleh pengguna saat ini kepada target.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    target = _extract_target_username(target_username)
+    if not target:
+        return jsonify({'result': 'fail', 'msg': 'Target username is required'}), 400
+
+    db.follow_requests.delete_many({
+        'requester': current_username,
+        'target': target,
+        'status': 'pending'
+    })
+
+    db.notifications.delete_many({
+        'recipient': target,
+        'actor': current_username,
+        'type': 'follow_request'
+    })
+
+    follower_count = db.follows.count_documents({'following': target})
+    following_count = db.follows.count_documents({'follower': current_username})
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Permintaan mengikuti ke @{target} telah dibatalkan',
+        'is_requested': False,
+        'is_following': False,
+        'follower_count': follower_count,
+        'following_count': following_count
+    }), 200
+
+
+@app.route('/api/followers/<follower_username>/remove', methods=['POST'])
+def remove_follower(follower_username):
+    """
+    Menghapus follower dari akun pengguna saat ini (mencabut akses terhadap konten privat).
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not follower_username:
+        return jsonify({'result': 'fail', 'msg': 'Follower username is required'}), 400
+
+    db.follows.delete_one({'follower': follower_username, 'following': current_username})
+    follower_count = db.follows.count_documents({'following': current_username})
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'@{follower_username} telah dihapus dari daftar pengikut Anda',
+        'follower_count': follower_count
+    }), 200
+
+
+# ==========================================
+# ACCOUNT & PRIVACY SETTINGS SUBSYSTEM
+# ==========================================
+
+EMAIL_REGEX = re.compile(r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$')
+USERNAME_REGEX = re.compile(r'^[a-zA-Z0-9_]{3,30}$')
+RESERVED_USERNAMES = {'admin', 'settings', 'login', 'logout', 'sign_in', 'sign_out', 'sign_up', 'api', 'about', 'explore', 'notifications', 'community', 'communities', 'blocked', 'muted'}
+
+
+@app.route('/settings', methods=['GET'])
+def settings_page():
+    """Halaman Pengaturan Akun, Privasi, Keamanan, dan Manajemen Akun."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'password': 0})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    unread_count = get_unread_count(current_username)
+    is_admin = is_admin_user(current_username)
+    pending_requests_count = get_pending_follow_requests_count(current_username)
+
+    return render_template(
+        'settings.html',
+        user_info=user_info,
+        unread_count=unread_count,
+        is_admin=is_admin,
+        pending_requests_count=pending_requests_count
+    )
+
+
+@app.route('/api/account/settings', methods=['GET'])
+def get_account_settings_api():
+    """Mengambil data pengaturan akun dan privasi saat ini bagi pengguna yang login."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_doc = db.users.find_one({'username': current_username}, {'password': 0})
+    if not user_doc:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    return jsonify({
+        'result': 'success',
+        'settings': {
+            'username': user_doc.get('username'),
+            'profile_name': user_doc.get('profile_name', user_doc.get('username')),
+            'profile_info': user_doc.get('profile_info', ''),
+            'profile_pic_real': user_doc.get('profile_pic_real', 'profile_pics/profile_placeholder.png'),
+            'email': user_doc.get('email', ''),
+            'is_private': bool(user_doc.get('is_private', False)),
+            'show_follow_counts': bool(user_doc.get('show_follow_counts', True)),
+            'show_bio': bool(user_doc.get('show_bio', True)),
+            'default_post_privacy': user_doc.get('default_post_privacy', 'public'),
+            'created_at': user_doc.get('created_at', ''),
+            'pending_requests_count': get_pending_follow_requests_count(current_username)
+        }
+    }), 200
+
+
+@app.route('/api/account/profile', methods=['POST'])
+def update_account_profile():
+    """
+    Memperbarui profil akun:
+    - Display Name (profile_name)
+    - Bio (profile_info)
+    - Email (validasi format dan keunikan)
+    - Profile Picture
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    data = request.get_json(silent=True) or request.form or {}
+
+    display_name = data.get('profile_name') or data.get('display_name') or data.get('name_give')
+    bio = data.get('profile_info') or data.get('bio') or data.get('about_give')
+    email = data.get('email')
+
+    update_fields = {}
+
+    if display_name is not None:
+        name_clean = str(display_name).strip()
+        if len(name_clean) > 50:
+            return jsonify({'result': 'fail', 'msg': 'Display name cannot exceed 50 characters'}), 400
+        if not name_clean:
+            return jsonify({'result': 'fail', 'msg': 'Display name cannot be empty'}), 400
+        update_fields['profile_name'] = name_clean
+
+    if bio is not None:
+        bio_clean = str(bio).strip()
+        if len(bio_clean) > 500:
+            return jsonify({'result': 'fail', 'msg': 'Bio cannot exceed 500 characters'}), 400
+        update_fields['profile_info'] = bio_clean
+
+    if email is not None:
+        email_clean = str(email).strip().lower()
+        if email_clean:
+            if not EMAIL_REGEX.match(email_clean):
+                return jsonify({'result': 'fail', 'msg': 'Format email tidak valid'}), 400
+            duplicate = db.users.find_one({'email': email_clean, 'username': {'$ne': current_username}})
+            if duplicate:
+                return jsonify({'result': 'fail', 'msg': 'Email sudah digunakan oleh akun lain'}), 409
+        update_fields['email'] = email_clean
+
+    if 'file_give' in request.files or 'profile_image' in request.files:
+        file = request.files.get('file_give') or request.files.get('profile_image')
+        if file and file.filename != '':
+            raw_bytes = file.read()
+            detected = _detect_image_format(raw_bytes)
+            if not detected:
+                return jsonify({'result': 'fail', 'msg': 'Format gambar tidak didukung (gunakan JPG, PNG, GIF, atau WebP)'}), 400
+            ext = file.filename.split('.')[-1].lower()
+            filename = f"{current_username}_{datetime.now().strftime('%Y%m%d%H%M%S')}.{ext}"
+            file_path = f"/profile_pics/{filename}"
+            target_dir = os.path.join(app.root_path, 'static', 'profile_pics')
+            os.makedirs(target_dir, exist_ok=True)
+            with open(os.path.join(target_dir, filename), 'wb') as f:
+                f.write(raw_bytes)
+            update_fields['profile_pic'] = filename
+            update_fields['profile_pic_real'] = file_path
+
+    if update_fields:
+        db.users.update_one({'username': current_username}, {'$set': update_fields})
+
+    updated_user = db.users.find_one({'username': current_username}, {'password': 0})
+    return jsonify({
+        'result': 'success',
+        'msg': 'Profil akun berhasil diperbarui',
+        'user': {
+            'username': updated_user.get('username'),
+            'profile_name': updated_user.get('profile_name'),
+            'profile_info': updated_user.get('profile_info'),
+            'profile_pic_real': updated_user.get('profile_pic_real'),
+            'email': updated_user.get('email', '')
+        }
+    }), 200
+
+
+@app.route('/api/account/change_username', methods=['POST'])
+def change_username():
+    """
+    Mengubah username pengguna dengan validasi format dan keunikan menyeluruh,
+    serta melakukan cascading update ke seluruh koleksi terkait dan menerbitkan token JWT baru.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    data = request.get_json(silent=True) or request.form or {}
+    new_username = (data.get('new_username') or '').strip().lower()
+
+    if not new_username:
+        return jsonify({'result': 'fail', 'msg': 'New username is required'}), 400
+
+    if new_username == current_username:
+        return jsonify({'result': 'fail', 'msg': 'Username baru sama dengan username saat ini'}), 400
+
+    if not USERNAME_REGEX.match(new_username):
+        return jsonify({'result': 'fail', 'msg': 'Username harus terdiri dari 3-30 karakter alfanumerik atau garis bawah (_)'}), 400
+
+    if new_username in RESERVED_USERNAMES:
+        return jsonify({'result': 'fail', 'msg': 'Username ini dicadangkan untuk sistem'}), 400
+
+    if db.users.find_one({'username': new_username}):
+        return jsonify({'result': 'fail', 'msg': 'Username sudah digunakan'}), 409
+
+    db.users.update_one({'username': current_username}, {'$set': {'username': new_username}})
+    db.posts.update_many({'username': current_username}, {'$set': {'username': new_username}})
+    db.comments.update_many({'username': current_username}, {'$set': {'username': new_username}})
+    db.follows.update_many({'follower': current_username}, {'$set': {'follower': new_username}})
+    db.follows.update_many({'following': current_username}, {'$set': {'following': new_username}})
+    db.follow_requests.update_many({'requester': current_username}, {'$set': {'requester': new_username}})
+    db.follow_requests.update_many({'target': current_username}, {'$set': {'target': new_username}})
+    db.bookmarks.update_many({'username': current_username}, {'$set': {'username': new_username}})
+    db.blocks.update_many({'blocker': current_username}, {'$set': {'blocker': new_username}})
+    db.blocks.update_many({'blocked': current_username}, {'$set': {'blocked': new_username}})
+    db.mutes.update_many({'muter': current_username}, {'$set': {'muter': new_username}})
+    db.mutes.update_many({'muted': current_username}, {'$set': {'muted': new_username}})
+    db.notifications.update_many({'recipient': current_username}, {'$set': {'recipient': new_username}})
+    db.notifications.update_many({'actor': current_username}, {'$set': {'actor': new_username}})
+    db.reports.update_many({'reporter_id': current_username}, {'$set': {'reporter_id': new_username}})
+    db.reports.update_many({'target_author': current_username}, {'$set': {'target_author': new_username}})
+    db.reports.update_many({'target_type': 'user', 'target_id': current_username}, {'$set': {'target_id': new_username}})
+    if hasattr(db, 'community_members'):
+        db.community_members.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
+
+    user_doc = db.users.find_one({'username': new_username})
+    new_payload = {
+        'id': new_username,
+        'token_version': user_doc.get('token_version', 1),
+        'exp': datetime.now(timezone.utc) + timedelta(seconds=60 * 60 * 24)
+    }
+    new_token = jwt.encode(new_payload, SECRET_KEY, algorithm='HS256')
+
+    response = jsonify({
+        'result': 'success',
+        'msg': f'Username berhasil diubah menjadi @{new_username}',
+        'new_username': new_username,
+        'token': new_token
+    })
+    response.set_cookie('mytoken', new_token, max_age=60 * 60 * 24, path='/', samesite='Lax', secure=IS_PRODUCTION)
+    return response, 200
+
+
+@app.route('/api/account/change_password', methods=['POST'])
+def change_password():
+    """
+    Mengubah password pengguna dengan memverifikasi password lama terlebih dahulu.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_doc = db.users.find_one({'username': current_username})
+    if not user_doc:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    data = request.get_json(silent=True) or request.form or {}
+    old_password = data.get('old_password') or data.get('current_password') or ''
+    new_password = data.get('new_password') or ''
+    confirm_password = data.get('confirm_password')
+
+    if not old_password or not new_password:
+        return jsonify({'result': 'fail', 'msg': 'Password lama dan password baru wajib diisi'}), 400
+
+    old_pw_hash = hashlib.sha256(old_password.encode('utf-8')).hexdigest()
+    if old_pw_hash != user_doc.get('password'):
+        return jsonify({'result': 'fail', 'msg': 'Password saat ini tidak sesuai'}), 400
+
+    if len(new_password) < 6:
+        return jsonify({'result': 'fail', 'msg': 'Password baru minimal harus 6 karakter'}), 400
+
+    if confirm_password is not None and confirm_password != new_password:
+        return jsonify({'result': 'fail', 'msg': 'Konfirmasi password baru tidak cocok'}), 400
+
+    new_pw_hash = hashlib.sha256(new_password.encode('utf-8')).hexdigest()
+    new_token_ver = user_doc.get('token_version', 1) + 1
+
+    db.users.update_one(
+        {'username': current_username},
+        {
+            '$set': {
+                'password': new_pw_hash,
+                'token_version': new_token_ver,
+                'password_updated_at': datetime.now(timezone.utc).isoformat()
+            }
+        }
+    )
+
+    new_payload = {
+        'id': current_username,
+        'token_version': new_token_ver,
+        'exp': datetime.now(timezone.utc) + timedelta(seconds=60 * 60 * 24)
+    }
+    new_token = jwt.encode(new_payload, SECRET_KEY, algorithm='HS256')
+
+    response = jsonify({
+        'result': 'success',
+        'msg': 'Password berhasil diperbarui',
+        'token': new_token
+    })
+    response.set_cookie('mytoken', new_token, max_age=60 * 60 * 24, path='/', samesite='Lax', secure=IS_PRODUCTION)
+    return response, 200
+
+
+@app.route('/api/account/privacy', methods=['POST'])
+def update_privacy_settings():
+    """
+    Mengubah pengaturan privasi akun:
+    - is_private (True/False)
+    - show_follow_counts (True/False)
+    - show_bio (True/False)
+    - default_post_privacy ('public', 'followers', 'private')
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    data = request.get_json(silent=True) or request.form or {}
+
+    update_fields = {}
+
+    if 'is_private' in data:
+        val = data.get('is_private')
+        if isinstance(val, str):
+            val = val.lower() in ('true', '1', 'yes')
+        update_fields['is_private'] = bool(val)
+
+    if 'show_follow_counts' in data:
+        val = data.get('show_follow_counts')
+        if isinstance(val, str):
+            val = val.lower() in ('true', '1', 'yes')
+        update_fields['show_follow_counts'] = bool(val)
+
+    if 'show_bio' in data:
+        val = data.get('show_bio')
+        if isinstance(val, str):
+            val = val.lower() in ('true', '1', 'yes')
+        update_fields['show_bio'] = bool(val)
+
+    if 'default_post_privacy' in data:
+        val = str(data.get('default_post_privacy')).strip().lower()
+        if val in ('public', 'followers', 'private'):
+            update_fields['default_post_privacy'] = val
+
+    if update_fields:
+        db.users.update_one({'username': current_username}, {'$set': update_fields})
+
+    updated_user = db.users.find_one({'username': current_username}, {'password': 0})
+    return jsonify({
+        'result': 'success',
+        'msg': 'Pengaturan privasi berhasil diperbarui',
+        'privacy': {
+            'is_private': bool(updated_user.get('is_private', False)),
+            'show_follow_counts': bool(updated_user.get('show_follow_counts', True)),
+            'show_bio': bool(updated_user.get('show_bio', True)),
+            'default_post_privacy': updated_user.get('default_post_privacy', 'public')
+        }
+    }), 200
+
+
+@app.route('/api/account/deactivate', methods=['POST'])
+def deactivate_account():
+    """
+    Menonaktifkan akun secara sementara. Memerlukan konfirmasi password.
+    Menghapus cookie sesi aktif.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_doc = db.users.find_one({'username': current_username})
+    if not user_doc:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    data = request.get_json(silent=True) or request.form or {}
+    password = data.get('password') or ''
+    if not password:
+        return jsonify({'result': 'fail', 'msg': 'Password konfirmasi wajib diisi'}), 400
+
+    pw_hash = hashlib.sha256(password.encode('utf-8')).hexdigest()
+    if pw_hash != user_doc.get('password'):
+        return jsonify({'result': 'fail', 'msg': 'Password tidak sesuai'}), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_token_ver = user_doc.get('token_version', 1) + 1
+    db.users.update_one(
+        {'username': current_username},
+        {
+            '$set': {
+                'is_deactivated': True,
+                'deactivated_at': now_iso,
+                'token_version': new_token_ver
+            }
+        }
+    )
+
+    response = jsonify({
+        'result': 'success',
+        'msg': 'Akun Anda berhasil dinonaktifkan sementara. Anda dapat mengaktifkannya kembali kapan saja dengan masuk kembali.'
+    })
+    response.delete_cookie('mytoken', path='/')
+    return response, 200
+
+
+@app.route('/api/account/reactivate', methods=['POST'])
+def reactivate_account():
+    """
+    Mengaktifkan kembali akun yang sedang dinonaktifkan.
+    """
+    data = request.get_json(silent=True) or request.form or {}
+    username = (data.get('username') or data.get('username_give') or '').strip()
+    password = data.get('password') or data.get('password_give') or ''
+
+    if not username or not password:
+        return jsonify({'result': 'fail', 'msg': 'Username dan password wajib diisi'}), 400
+
+    pw_hash = hashlib.sha256(password.encode('utf-8')).hexdigest()
+    user_doc = db.users.find_one({'username': username, 'password': pw_hash})
+    if not user_doc:
+        return jsonify({'result': 'fail', 'msg': 'Username atau password tidak sesuai'}), 401
+
+    if user_doc.get('is_suspended') is True:
+        return jsonify({'result': 'fail', 'msg': 'Akun Anda sedang ditangguhkan oleh administrator'}), 403
+
+    db.users.update_one(
+        {'username': username},
+        {
+            '$set': {
+                'is_deactivated': False,
+                'deactivated_at': None
+            }
+        }
+    )
+
+    token_ver = user_doc.get('token_version', 1)
+    payload = {
+        'id': username,
+        'token_version': token_ver,
+        'exp': datetime.now(timezone.utc) + timedelta(seconds=60 * 60 * 24)
+    }
+    token = jwt.encode(payload, SECRET_KEY, algorithm='HS256')
+
+    response = jsonify({
+        'result': 'success',
+        'msg': 'Akun Anda berhasil diaktifkan kembali. Selamat datang kembali di Sweeter!',
+        'token': token
+    })
+    response.set_cookie('mytoken', token, max_age=60 * 60 * 24, path='/', samesite='Lax', secure=IS_PRODUCTION)
+    return response, 200
+
+
+@app.route('/api/account/delete', methods=['POST'])
+def delete_account():
+    """
+    Menghapus akun secara permanen beserta seluruh relasi data terkait
+    (posts, comments, replies, reactions, bookmarks, follows, follow requests, blocks, mutes, notifications).
+    Memerlukan konfirmasi password.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_doc = db.users.find_one({'username': current_username})
+    if not user_doc:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    data = request.get_json(silent=True) or request.form or {}
+    password = data.get('password') or ''
+    if not password:
+        return jsonify({'result': 'fail', 'msg': 'Password konfirmasi wajib diisi untuk menghapus akun'}), 400
+
+    pw_hash = hashlib.sha256(password.encode('utf-8')).hexdigest()
+    if pw_hash != user_doc.get('password'):
+        return jsonify({'result': 'fail', 'msg': 'Password tidak sesuai'}), 400
+
+    # 1. Hapus gambar-gambar fisik postingan milik user
+    user_posts = list(db.posts.find({'username': current_username}))
+    for p in user_posts:
+        if p.get('post_type') != 'repost':
+            for img in (p.get('images') or []):
+                if isinstance(img, dict) and img.get('filename'):
+                    safe_delete_post_image(img['filename'], check_db_refs=False)
+
+    post_ids = [str(p['_id']) for p in user_posts]
+
+    # 2. Hapus seluruh data postingan & reposts terkait
+    db.posts.delete_many({'username': current_username})
+    if post_ids:
+        db.posts.delete_many({'original_post_id': {'$in': post_ids}})
+        db.comments.delete_many({'post_id': {'$in': post_ids}})
+        db.bookmarks.delete_many({'post_id': {'$in': post_ids}})
+        db.likes.delete_many({'post_id': {'$in': post_ids}})
+        db.stars.delete_many({'post_id': {'$in': post_ids}})
+        db.thumbs.delete_many({'post_id': {'$in': post_ids}})
+        for pid in post_ids:
+            cleanup_notifications_for_post(pid)
+
+    # 3. Hapus interaksi yang dilakukan oleh user
+    db.comments.delete_many({'username': current_username})
+    db.bookmarks.delete_many({'username': current_username})
+    db.likes.delete_many({'username': current_username})
+    db.stars.delete_many({'username': current_username})
+    db.thumbs.delete_many({'username': current_username})
+
+    # 4. Hapus relasi follow & follow requests
+    db.follows.delete_many({'$or': [{'follower': current_username}, {'following': current_username}]})
+    db.follow_requests.delete_many({'$or': [{'requester': current_username}, {'target': current_username}]})
+
+    # 5. Hapus relasi block & mute
+    db.blocks.delete_many({'$or': [{'blocker': current_username}, {'blocked': current_username}]})
+    db.mutes.delete_many({'$or': [{'muter': current_username}, {'muted': current_username}]})
+
+    # 6. Hapus notifikasi
+    db.notifications.delete_many({'$or': [{'recipient': current_username}, {'actor': current_username}]})
+
+    # 7. Hapus keanggotaan komunitas jika ada
+    if hasattr(db, 'community_members'):
+        db.community_members.delete_many({'user_id': current_username})
+
+    # 8. Hapus dokumen akun user
+    db.users.delete_one({'username': current_username})
+
+    response = jsonify({
+        'result': 'success',
+        'msg': 'Akun Anda dan seluruh data terkait telah berhasil dihapus secara permanen.'
+    })
+    response.delete_cookie('mytoken', path='/')
+    return response, 200
+
+
+@app.route('/api/account/logout_all_sessions', methods=['POST'])
+def logout_all_sessions():
+    """
+    Mengakhiri seluruh sesi aktif di semua perangkat dengan menginkrementasikan token_version.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_doc = db.users.find_one({'username': current_username})
+    if not user_doc:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    new_version = user_doc.get('token_version', 1) + 1
+    db.users.update_one({'username': current_username}, {'$set': {'token_version': new_version}})
+
+    response = jsonify({
+        'result': 'success',
+        'msg': 'Berhasil keluar dari seluruh sesi di semua perangkat.'
+    })
+    response.delete_cookie('mytoken', path='/')
+    return response, 200
+
+
+# ==========================================
+# BLOCK, MUTE, REPORT & MODERATION SUBSYSTEM
+# ==========================================
+
+VALID_REPORT_REASONS = {
+    'spam': 'Spam',
+    'harassment': 'Harassment or Bullying',
+    'hate_speech': 'Hate Speech',
+    'inappropriate_content': 'Inappropriate Content',
+    'impersonation': 'Impersonation',
+    'misinformation': 'Misinformation',
+    'other': 'Other'
+}
+
+
+@app.route('/api/block', methods=['POST'])
+@app.route('/api/users/<target_username>/block', methods=['POST'])
+def block_user(target_username=None):
+    """
+    Endpoint untuk memblokir pengguna lain.
+    Ketika User A memblokir User B:
+    - User B tidak dapat mengikuti User A.
+    - User A dan User B otomatis saling berhenti mengikuti jika sebelumnya memiliki relasi follow.
+    - Konten, interaksi, profil, komentar, dan notifikasi saling terisolasi.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    target = _extract_target_username(target_username)
+    if not target:
+        return jsonify({'result': 'fail', 'msg': 'Target username is required'}), 400
+
+    if current_username == target:
+        return jsonify({'result': 'fail', 'msg': 'You cannot block yourself'}), 400
+
+    target_user = db.users.find_one({'username': target})
+    if not target_user:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        db.blocks.insert_one({
+            'blocker': current_username,
+            'blocked': target,
+            'created_at': now_iso
+        })
+    except DuplicateKeyError:
+        pass  # Idempotent
+
+    # Otomatis saling berhenti mengikuti (mutual unfollow)
+    db.follows.delete_many({
+        '$or': [
+            {'follower': current_username, 'following': target},
+            {'follower': target, 'following': current_username}
+        ]
+    })
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Successfully blocked @{target}',
+        'target_username': target,
+        'is_blocked': True
+    }), 200
+
+
+@app.route('/api/unblock', methods=['POST'])
+@app.route('/api/users/<target_username>/unblock', methods=['POST'])
+def unblock_user(target_username=None):
+    """
+    Endpoint untuk membuka blokir (unblock) pengguna lain.
+    Unblock tidak otomatis mengembalikan relasi follow sebelumnya.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    target = _extract_target_username(target_username)
+    if not target:
+        return jsonify({'result': 'fail', 'msg': 'Target username is required'}), 400
+
+    if current_username == target:
+        return jsonify({'result': 'fail', 'msg': 'You cannot unblock yourself'}), 400
+
+    db.blocks.delete_one({'blocker': current_username, 'blocked': target})
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Successfully unblocked @{target}',
+        'target_username': target,
+        'is_blocked': False
+    }), 200
+
+
+@app.route('/api/blocked_users', methods=['GET'])
+def get_blocked_users_api():
+    """Mengambil daftar akun yang diblokir oleh pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    block_docs = list(db.blocks.find({'blocker': current_username}).sort('created_at', -1))
+    blocked_usernames = [b['blocked'] for b in block_docs]
+
+    user_docs = {
+        u['username']: u
+        for u in db.users.find({'username': {'$in': blocked_usernames}}, {'password': 0})
+    }
+
+    blocked_list = []
+    for b in block_docs:
+        uname = b['blocked']
+        u = user_docs.get(uname)
+        blocked_list.append({
+            'username': uname,
+            'profile_name': u.get('profile_name', uname) if u else uname,
+            'profile_pic_real': u.get('profile_pic_real', 'profile_pics/profile_placeholder.png') if u else 'profile_pics/profile_placeholder.png',
+            'profile_info': u.get('profile_info', '') if u else '',
+            'blocked_at': b.get('created_at', '')
+        })
+
+    return jsonify({
+        'result': 'success',
+        'total': len(blocked_list),
+        'blocked_users': blocked_list
+    }), 200
+
+
+@app.route('/blocked', methods=['GET'])
+def blocked_users_page():
+    """Halaman pengaturan manajemen akun yang diblokir."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    unread_count = get_unread_count(current_username)
+    is_admin = is_admin_user(current_username)
+    return render_template(
+        'blocked_users.html',
+        user_info=user_info,
+        unread_count=unread_count,
+        is_admin=is_admin
+    )
+
+
+@app.route('/api/mute', methods=['POST'])
+@app.route('/api/users/<target_username>/mute', methods=['POST'])
+def mute_user(target_username=None):
+    """
+    Endpoint untuk me-mute pengguna lain.
+    Mute menyembunyikan postingan, repost, quote, notifikasi dari timeline tanpa mengubah relasi follow.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    target = _extract_target_username(target_username)
+    if not target:
+        return jsonify({'result': 'fail', 'msg': 'Target username is required'}), 400
+
+    if current_username == target:
+        return jsonify({'result': 'fail', 'msg': 'You cannot mute yourself'}), 400
+
+    target_user = db.users.find_one({'username': target})
+    if not target_user:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        db.mutes.insert_one({
+            'muter': current_username,
+            'muted': target,
+            'created_at': now_iso
+        })
+    except DuplicateKeyError:
+        pass  # Idempotent
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Successfully muted @{target}',
+        'target_username': target,
+        'is_muted': True
+    }), 200
+
+
+@app.route('/api/unmute', methods=['POST'])
+@app.route('/api/users/<target_username>/unmute', methods=['POST'])
+def unmute_user(target_username=None):
+    """
+    Endpoint untuk membuka mute (unmute) pengguna lain.
+    Unmute mengembalikan visibilitas konten pengguna tanpa mengubah relasi follow atau status block.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    target = _extract_target_username(target_username)
+    if not target:
+        return jsonify({'result': 'fail', 'msg': 'Target username is required'}), 400
+
+    if current_username == target:
+        return jsonify({'result': 'fail', 'msg': 'You cannot unmute yourself'}), 400
+
+    db.mutes.delete_one({'muter': current_username, 'muted': target})
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Successfully unmuted @{target}',
+        'target_username': target,
+        'is_muted': False
+    }), 200
+
+
+@app.route('/api/muted_users', methods=['GET'])
+def get_muted_users_api():
+    """Mengambil daftar akun yang di-mute oleh pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    mute_docs = list(db.mutes.find({'muter': current_username}).sort('created_at', -1))
+    muted_usernames = [m['muted'] for m in mute_docs]
+
+    user_docs = {
+        u['username']: u
+        for u in db.users.find({'username': {'$in': muted_usernames}}, {'password': 0})
+    }
+
+    muted_list = []
+    for m in mute_docs:
+        uname = m['muted']
+        u = user_docs.get(uname)
+        muted_list.append({
+            'username': uname,
+            'profile_name': u.get('profile_name', uname) if u else uname,
+            'profile_pic_real': u.get('profile_pic_real', 'profile_pics/profile_placeholder.png') if u else 'profile_pics/profile_placeholder.png',
+            'profile_info': u.get('profile_info', '') if u else '',
+            'muted_at': m.get('created_at', '')
+        })
+
+    return jsonify({
+        'result': 'success',
+        'total': len(muted_list),
+        'muted_users': muted_list
+    }), 200
+
+
+@app.route('/muted', methods=['GET'])
+def muted_users_page():
+    """Halaman pengaturan manajemen akun yang di-mute."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    unread_count = get_unread_count(current_username)
+    is_admin = is_admin_user(current_username)
+    return render_template(
+        'muted_users.html',
+        user_info=user_info,
+        unread_count=unread_count,
+        is_admin=is_admin
+    )
+
+
+@app.route('/api/users/<target_username>/relationship', methods=['GET'])
+def user_relationship_status(target_username=None):
+    """
+    Memeriksa status interaksi sosial antara pengguna saat ini dan target:
+    - is_following
+    - is_followed_by
+    - is_blocked_by_me
+    - is_blocking_me
+    - is_muted_by_me
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    target = _extract_target_username(target_username)
+    if not target:
+        return jsonify({'result': 'fail', 'msg': 'Target username is required'}), 400
+
+    target_user = db.users.find_one({'username': target})
+    if not target_user:
+        return jsonify({'result': 'fail', 'msg': 'User not found'}), 404
+
+    is_following_val = is_following(current_username, target)
+    is_followed_by_val = is_following(target, current_username)
+    is_blocked_by_me_val = is_blocked(current_username, target)
+    is_blocking_me_val = is_blocked(target, current_username)
+    is_muted_by_me_val = is_muted(current_username, target)
+
+    return jsonify({
+        'result': 'success',
+        'current_username': current_username,
+        'target_username': target,
+        'is_following': is_following_val,
+        'is_followed_by': is_followed_by_val,
+        'is_blocked_by_me': is_blocked_by_me_val,
+        'is_blocking_me': is_blocking_me_val,
+        'is_muted_by_me': is_muted_by_me_val
+    }), 200
+
+
+@app.route('/api/reports', methods=['POST'])
+def submit_report():
+    """
+    Endpoint pelaporan konten atau profil yang melanggar aturan komunitas:
+    - Target: user, post, comment, reply
+    - Alasan: spam, harassment, hate_speech, inappropriate_content, impersonation, misinformation, other
+    - Validasi keberadaan target, batas panjang deskripsi, proteksi duplikasi, dan keamanan XSS.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+
+    # Ekstraksi input dari JSON atau Form-data
+    target_type = None
+    target_id = None
+    reason = None
+    description = ""
+
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        target_type = data.get('target_type')
+        target_id = data.get('target_id')
+        reason = data.get('reason')
+        description = data.get('description', '')
+    else:
+        target_type = request.form.get('target_type')
+        target_id = request.form.get('target_id')
+        reason = request.form.get('reason')
+        description = request.form.get('description', '')
+
+    target_type = str(target_type).strip().lower() if target_type else ''
+    target_id = str(target_id).strip() if target_id else ''
+    reason = str(reason).strip().lower() if reason else ''
+    description = str(description).strip() if description else ''
+
+    # Validasi kelengkapan parameter
+    if not target_type or target_type not in ('user', 'post', 'comment', 'reply'):
+        return jsonify({'result': 'fail', 'msg': 'Invalid target_type. Must be user, post, comment, or reply'}), 400
+
+    if not target_id:
+        return jsonify({'result': 'fail', 'msg': 'target_id is required'}), 400
+
+    if reason not in VALID_REPORT_REASONS:
+        return jsonify({
+            'result': 'fail',
+            'msg': f'Invalid report reason. Must be one of: {", ".join(VALID_REPORT_REASONS.keys())}'
+        }), 400
+
+    if len(description) > 1000:
+        return jsonify({'result': 'fail', 'msg': 'Description exceeds maximum length of 1000 characters'}), 400
+
+    # Validasi keberadaan target & cegah pelaporan terhadap konten diri sendiri
+    target_author = None
+    snapshot = {}
+
+    if target_type == 'user':
+        if target_id == current_username:
+            return jsonify({'result': 'fail', 'msg': 'You cannot report yourself'}), 400
+        target_user = db.users.find_one({'username': target_id})
+        if not target_user:
+            return jsonify({'result': 'fail', 'msg': 'Target user not found'}), 404
+        target_author = target_id
+        snapshot = {
+            'username': target_id,
+            'profile_name': target_user.get('profile_name', target_id),
+            'profile_info': target_user.get('profile_info', '')
+        }
+    elif target_type == 'post':
+        if not ObjectId.is_valid(target_id):
+            return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+        target_post = db.posts.find_one({'_id': ObjectId(target_id)})
+        if not target_post:
+            return jsonify({'result': 'fail', 'msg': 'Target post not found'}), 404
+        if target_post.get('username') == current_username:
+            return jsonify({'result': 'fail', 'msg': 'You cannot report your own post'}), 400
+        target_author = target_post.get('username')
+        snapshot = {
+            'author': target_author,
+            'comment': target_post.get('comment', ''),
+            'post_type': target_post.get('post_type', 'original'),
+            'date': target_post.get('date', ''),
+            'image_count': len(target_post.get('images') or [])
+        }
+    elif target_type in ('comment', 'reply'):
+        if not ObjectId.is_valid(target_id):
+            return jsonify({'result': 'fail', 'msg': 'Invalid comment ID format'}), 400
+        target_comment = db.comments.find_one({'_id': ObjectId(target_id)})
+        if not target_comment:
+            return jsonify({'result': 'fail', 'msg': 'Target comment not found'}), 404
+        if target_comment.get('username') == current_username:
+            return jsonify({'result': 'fail', 'msg': 'You cannot report your own comment'}), 400
+        target_author = target_comment.get('username')
+        snapshot = {
+            'author': target_author,
+            'post_id': str(target_comment.get('post_id')),
+            'parent_comment_id': str(target_comment.get('parent_comment_id')) if target_comment.get('parent_comment_id') else None,
+            'content': target_comment.get('content', ''),
+            'created_at': target_comment.get('created_at', '')
+        }
+
+    # Pencegahan laporan duplikat yang sedang aktif
+    existing_report = db.reports.find_one({
+        'reporter_id': current_username,
+        'target_type': target_type,
+        'target_id': target_id,
+        'status': {'$in': ['pending', 'under_review']}
+    })
+    if existing_report:
+        return jsonify({
+            'result': 'fail',
+            'msg': 'You have already submitted a report for this target that is currently under review.'
+        }), 409
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    report_doc = {
+        'reporter_id': current_username,
+        'target_type': target_type,
+        'target_id': target_id,
+        'target_author': target_author,
+        'target_snapshot': snapshot,
+        'reason': reason,
+        'reason_label': VALID_REPORT_REASONS[reason],
+        'description': description,
+        'status': 'pending',  # pending, under_review, resolved, rejected
+        'created_at': now_iso,
+        'updated_at': now_iso,
+        'assigned_admin': None,
+        'moderation_notes': [],
+        'resolved_by': None,
+        'resolved_at': None
+    }
+
+    insert_res = db.reports.insert_one(report_doc)
+    return jsonify({
+        'result': 'success',
+        'msg': 'Report submitted successfully. Thank you for helping keep Sweeter safe.',
+        'report_id': str(insert_res.inserted_id)
+    }), 201
+
+
+# ==========================================
+# ADMIN MODERATION DASHBOARD & ACTIONS
+# ==========================================
+
+@app.route('/admin/reports', methods=['GET'])
+def admin_reports_page():
+    """Halaman Dashboard Moderasi Khusus Administrator."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    if not is_admin_user(current_username):
+        return render_template('404.html', username=current_username), 403
+
+    user_info = db.users.find_one({'username': current_username})
+    unread_count = get_unread_count(current_username)
+    return render_template(
+        'admin_reports.html',
+        user_info=user_info,
+        unread_count=unread_count,
+        is_admin=True
+    )
+
+
+@app.route('/api/admin/reports', methods=['GET'])
+def get_admin_reports_api():
+    """
+    API JSON untuk mengambil daftar laporan dan metrik moderasi bagi Administrator.
+    Memeriksa otorisasi administrator secara ketat pada sisi server.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not is_admin_user(current_username):
+        return jsonify({'result': 'fail', 'msg': 'Administrator privileges required'}), 403
+
+    status_filter = request.args.get('status', 'all').strip().lower()
+    reason_filter = request.args.get('reason', '').strip().lower()
+    target_type_filter = request.args.get('target_type', '').strip().lower()
+    limit_raw = request.args.get('limit', '50').strip()
+    page_raw = request.args.get('page', '1').strip()
+
+    try:
+        limit = max(1, min(int(limit_raw), 100))
+    except ValueError:
+        limit = 50
+
+    try:
+        page = max(1, int(page_raw))
+    except ValueError:
+        page = 1
+
+    skip = (page - 1) * limit
+
+    query = {}
+    if status_filter and status_filter != 'all':
+        query['status'] = status_filter
+    if reason_filter:
+        query['reason'] = reason_filter
+    if target_type_filter:
+        query['target_type'] = target_type_filter
+
+    total_count = db.reports.count_documents(query)
+    reports_cursor = db.reports.find(query).sort('created_at', -1).skip(skip).limit(limit)
+
+    reports_list = []
+    for r in reports_cursor:
+        r_id = str(r['_id'])
+        r['_id'] = r_id
+        reports_list.append(r)
+
+    # Statistik global untuk dashboard admin
+    stats = {
+        'total': db.reports.count_documents({}),
+        'pending': db.reports.count_documents({'status': 'pending'}),
+        'under_review': db.reports.count_documents({'status': 'under_review'}),
+        'resolved': db.reports.count_documents({'status': 'resolved'}),
+        'rejected': db.reports.count_documents({'status': 'rejected'}),
+    }
+
+    return jsonify({
+        'result': 'success',
+        'reports': reports_list,
+        'stats': stats,
+        'metrics': stats,
+        'total': total_count,
+        'page': page,
+        'limit': limit
+    }), 200
+
+
+@app.route('/api/admin/reports/<report_id>/status', methods=['POST'])
+def update_report_status(report_id):
+    """
+    Mengubah status laporan (pending, under_review, resolved, rejected)
+    serta menambahkan catatan moderasi secara aman.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not is_admin_user(current_username):
+        return jsonify({'result': 'fail', 'msg': 'Administrator privileges required'}), 403
+
+    if not report_id or not ObjectId.is_valid(report_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid report ID format'}), 400
+
+    report = db.reports.find_one({'_id': ObjectId(report_id)})
+    if not report:
+        return jsonify({'result': 'fail', 'msg': 'Report not found'}), 404
+
+    data = request.get_json(silent=True) or request.form or {}
+    new_status = (data.get('status') or '').strip().lower()
+    notes = (data.get('notes') or '').strip()
+
+    if new_status not in ('pending', 'under_review', 'resolved', 'rejected'):
+        return jsonify({'result': 'fail', 'msg': 'Invalid status. Must be pending, under_review, resolved, or rejected'}), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    update_doc = {
+        'status': new_status,
+        'updated_at': now_iso
+    }
+    if new_status in ('resolved', 'rejected'):
+        update_doc['resolved_by'] = current_username
+        update_doc['resolved_at'] = now_iso
+
+    note_entry = None
+    if notes:
+        note_entry = {
+            'admin': current_username,
+            'note': notes,
+            'timestamp': now_iso,
+            'status_at_note': new_status
+        }
+        db.reports.update_one(
+            {'_id': ObjectId(report_id)},
+            {
+                '$set': update_doc,
+                '$push': {'moderation_notes': note_entry}
+            }
+        )
+    else:
+        db.reports.update_one({'_id': ObjectId(report_id)}, {'$set': update_doc})
+
+    # Simpan jejak audit log
+    client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '')
+    db.moderation_logs.insert_one({
+        'admin_id': current_username,
+        'report_id': report_id,
+        'target_type': report.get('target_type'),
+        'target_id': report.get('target_id'),
+        'action': f'change_status_to_{new_status}',
+        'reason': notes or f'Status updated to {new_status}',
+        'timestamp': now_iso,
+        'ip_address': client_ip
+    })
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Report status updated to {new_status}',
+        'report_id': report_id,
+        'status': new_status
+    }), 200
+
+
+@app.route('/api/admin/reports/<report_id>/action', methods=['POST'])
+def take_moderation_action(report_id):
+    """
+    Eksekusi tindakan moderasi langsung oleh Administrator:
+    - dismiss: tolak laporan (rejected)
+    - resolve: selesaikan laporan (resolved)
+    - remove_post: hapus postingan target dengan cascading cleanup menyeluruh
+    - remove_comment: soft-delete komentar/reply target
+    - suspend_user: tangguhkan akun pengguna yang dilaporkan
+    - unsuspend_user: pulihkan akun yang ditangguhkan
+    Mencatat jejak audit log lengkap untuk setiap aksi.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not is_admin_user(current_username):
+        return jsonify({'result': 'fail', 'msg': 'Administrator privileges required'}), 403
+
+    if not report_id or not ObjectId.is_valid(report_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid report ID format'}), 400
+
+    report = db.reports.find_one({'_id': ObjectId(report_id)})
+    if not report:
+        return jsonify({'result': 'fail', 'msg': 'Report not found'}), 404
+
+    data = request.get_json(silent=True) or request.form or {}
+    action = (data.get('action') or '').strip().lower()
+    if action == 'dismiss_report':
+        action = 'dismiss'
+    reason = (data.get('reason') or data.get('notes') or '').strip()
+
+    if not action or action not in ('dismiss', 'resolve', 'remove_post', 'remove_comment', 'suspend_user', 'unsuspend_user'):
+        return jsonify({
+            'result': 'fail',
+            'msg': 'Invalid action. Must be dismiss, resolve, remove_post, remove_comment, suspend_user, or unsuspend_user'
+        }), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '')
+    target_type = report.get('target_type')
+    target_id = report.get('target_id')
+
+    # 1. Action: dismiss (Tolak laporan)
+    if action == 'dismiss':
+        db.reports.update_one(
+            {'_id': ObjectId(report_id)},
+            {
+                '$set': {
+                    'status': 'rejected',
+                    'updated_at': now_iso,
+                    'resolved_by': current_username,
+                    'resolved_at': now_iso
+                },
+                '$push': {
+                    'moderation_notes': {
+                        'admin': current_username,
+                        'note': reason or 'Report dismissed by administrator',
+                        'timestamp': now_iso,
+                        'action': 'dismiss'
+                    }
+                }
+            }
+        )
+
+    # 2. Action: resolve (Selesaikan laporan tanpa menghapus)
+    elif action == 'resolve':
+        db.reports.update_one(
+            {'_id': ObjectId(report_id)},
+            {
+                '$set': {
+                    'status': 'resolved',
+                    'updated_at': now_iso,
+                    'resolved_by': current_username,
+                    'resolved_at': now_iso
+                },
+                '$push': {
+                    'moderation_notes': {
+                        'admin': current_username,
+                        'note': reason or 'Report resolved by administrator',
+                        'timestamp': now_iso,
+                        'action': 'resolve'
+                    }
+                }
+            }
+        )
+
+    # 3. Action: remove_post (Hapus postingan dengan cascading cleanup)
+    elif action == 'remove_post':
+        if target_type != 'post' or not ObjectId.is_valid(target_id):
+            return jsonify({'result': 'fail', 'msg': 'Target is not a valid post'}), 400
+
+        target_post = db.posts.find_one({'_id': ObjectId(target_id)})
+        if target_post:
+            # Hapus dokumen postingan
+            db.posts.delete_one({'_id': ObjectId(target_id)})
+            # Bersihkan referensi terkait (bookmarks, reactions, comments, reposts, notifications, images)
+            db.bookmarks.delete_many({'post_id': target_id})
+            db.likes.delete_many({'post_id': target_id})
+            db.stars.delete_many({'post_id': target_id})
+            db.thumbs.delete_many({'post_id': target_id})
+            db.comments.delete_many({'post_id': target_id})
+            db.posts.delete_many({'original_post_id': target_id, 'post_type': 'repost'})
+            cleanup_notifications_for_post(target_id)
+
+            if target_post.get('post_type') != 'repost':
+                for img in (target_post.get('images') or []):
+                    if isinstance(img, dict) and img.get('filename'):
+                        safe_delete_post_image(img['filename'], check_db_refs=True)
+
+        db.reports.update_one(
+            {'_id': ObjectId(report_id)},
+            {
+                '$set': {
+                    'status': 'resolved',
+                    'updated_at': now_iso,
+                    'resolved_by': current_username,
+                    'resolved_at': now_iso
+                },
+                '$push': {
+                    'moderation_notes': {
+                        'admin': current_username,
+                        'note': reason or 'Target post was removed by administrator',
+                        'timestamp': now_iso,
+                        'action': 'remove_post'
+                    }
+                }
+            }
+        )
+
+    # 4. Action: remove_comment (Soft-delete komentar/reply)
+    elif action == 'remove_comment':
+        if target_type not in ('comment', 'reply') or not ObjectId.is_valid(target_id):
+            return jsonify({'result': 'fail', 'msg': 'Target is not a valid comment'}), 400
+
+        db.comments.update_one(
+            {'_id': ObjectId(target_id)},
+            {
+                '$set': {
+                    'is_deleted': True,
+                    'content': '[Komentar ini telah dihapus oleh tim moderasi]',
+                    'updated_at': now_iso
+                }
+            }
+        )
+
+        db.reports.update_one(
+            {'_id': ObjectId(report_id)},
+            {
+                '$set': {
+                    'status': 'resolved',
+                    'updated_at': now_iso,
+                    'resolved_by': current_username,
+                    'resolved_at': now_iso
+                },
+                '$push': {
+                    'moderation_notes': {
+                        'admin': current_username,
+                        'note': reason or 'Target comment was removed by administrator',
+                        'timestamp': now_iso,
+                        'action': 'remove_comment'
+                    }
+                }
+            }
+        )
+
+    # 5. Action: suspend_user (Tangguhkan akun pengguna)
+    elif action == 'suspend_user':
+        target_uname = report.get('target_author') or (target_id if target_type == 'user' else None)
+        if not target_uname:
+            return jsonify({'result': 'fail', 'msg': 'Cannot identify target user to suspend'}), 400
+
+        db.users.update_one(
+            {'username': target_uname},
+            {
+                '$set': {
+                    'is_suspended': True,
+                    'suspended_at': now_iso,
+                    'suspended_by': current_username,
+                    'suspension_reason': reason or 'Suspended due to community violation'
+                }
+            }
+        )
+
+        db.reports.update_one(
+            {'_id': ObjectId(report_id)},
+            {
+                '$set': {
+                    'status': 'resolved',
+                    'updated_at': now_iso,
+                    'resolved_by': current_username,
+                    'resolved_at': now_iso
+                },
+                '$push': {
+                    'moderation_notes': {
+                        'admin': current_username,
+                        'note': reason or f'User @{target_uname} was suspended by administrator',
+                        'timestamp': now_iso,
+                        'action': 'suspend_user'
+                    }
+                }
+            }
+        )
+
+    # 6. Action: unsuspend_user (Pulihkan penangguhan akun)
+    elif action == 'unsuspend_user':
+        target_uname = report.get('target_author') or (target_id if target_type == 'user' else None)
+        if not target_uname:
+            return jsonify({'result': 'fail', 'msg': 'Cannot identify target user to unsuspend'}), 400
+
+        db.users.update_one(
+            {'username': target_uname},
+            {
+                '$set': {
+                    'is_suspended': False,
+                    'unsuspended_at': now_iso,
+                    'unsuspended_by': current_username
+                }
+            }
+        )
+
+        db.reports.update_one(
+            {'_id': ObjectId(report_id)},
+            {
+                '$set': {
+                    'updated_at': now_iso
+                },
+                '$push': {
+                    'moderation_notes': {
+                        'admin': current_username,
+                        'note': reason or f'User @{target_uname} suspension was lifted by administrator',
+                        'timestamp': now_iso,
+                        'action': 'unsuspend_user'
+                    }
+                }
+            }
+        )
+
+    # Catat audit log untuk setiap tindakan
+    db.moderation_logs.insert_one({
+        'admin': current_username,
+        'admin_id': current_username,
+        'report_id': report_id,
+        'target_type': target_type,
+        'target_id': target_id,
+        'action': action,
+        'reason': reason or f'Executed moderation action: {action}',
+        'timestamp': now_iso,
+        'ip_address': client_ip
+    })
+
+    return jsonify({
+        'result': 'success',
+        'msg': f'Action {action} executed successfully',
+        'report_id': report_id,
+        'action': action
+    }), 200
+
+
+@app.route('/api/admin/audit_logs', methods=['GET'])
+def get_admin_audit_logs():
+    """Mengambil riwayat audit log tindakan moderasi admin."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not is_admin_user(current_username):
+        return jsonify({'result': 'fail', 'msg': 'Administrator privileges required'}), 403
+
+    limit_raw = request.args.get('limit', '50').strip()
+    try:
+        limit = max(1, min(int(limit_raw), 100))
+    except ValueError:
+        limit = 50
+
+    logs_cursor = db.moderation_logs.find().sort('timestamp', -1).limit(limit)
+    logs_list = []
+    for l in logs_cursor:
+        l['_id'] = str(l['_id'])
+        logs_list.append(l)
+
+    return jsonify({
+        'result': 'success',
+        'logs': logs_list,
+        'audit_logs': logs_list,
+        'total': len(logs_list)
+    }), 200
 
 
 # ==========================================
@@ -2733,6 +4730,10 @@ def get_trending_posts():
 
     now = datetime.now(timezone.utc)
     match_query = {'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
+    if current_username:
+        blocked_or_muted = get_all_blocked_relation_usernames(current_username) | set(get_muted_usernames(current_username))
+        if blocked_or_muted:
+            match_query['username'] = {'$nin': list(blocked_or_muted)}
 
     if period == 'today':
         cutoff = (now - timedelta(days=1)).isoformat()
@@ -2844,7 +4845,11 @@ def get_tag_posts_api(tag):
         limit = 20
 
     query = {'hashtags': clean_tag, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
-    total_count = db.posts.count_documents({'hashtags': clean_tag, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}})
+    if current_username:
+        blocked_or_muted = get_all_blocked_relation_usernames(current_username) | set(get_muted_usernames(current_username))
+        if blocked_or_muted:
+            query['username'] = {'$nin': list(blocked_or_muted)}
+    total_count = db.posts.count_documents(query)
 
     if sort_mode == 'latest':
         if cursor and ObjectId.is_valid(cursor):
@@ -2926,6 +4931,7 @@ def search_api():
 
     safe_q = re.escape(q)
     results = {'result': 'success', 'query': q, 'type': search_type, 'users': [], 'posts': [], 'hashtags': []}
+    blocked_or_muted = get_all_blocked_relation_usernames(current_username) | set(get_muted_usernames(current_username)) if current_username else set()
 
     # 1. Search Users
     if search_type in ['all', 'users']:
@@ -2935,10 +4941,12 @@ def search_api():
                 {'username': {'$regex': clean_user_q, '$options': 'i'}},
                 {'profile_name': {'$regex': clean_user_q, '$options': 'i'}}
             ]
-        }, {'password': 0}).limit(limit))
+        }, {'password': 0}).limit(limit * 2))
 
         for u in user_matches:
             uname = u['username']
+            if uname in blocked_or_muted:
+                continue
             results['users'].append({
                 'username': uname,
                 'profile_name': u.get('profile_name', uname),
@@ -2948,6 +4956,8 @@ def search_api():
                 'is_following': is_following(current_username, uname) if current_username else False,
                 'is_mine': (uname == current_username)
             })
+            if len(results['users']) >= limit:
+                break
 
     # 2. Search Hashtags (tanpa membocorkan postingan komunitas private)
     if search_type in ['all', 'tags'] or q.startswith('#'):
@@ -2975,6 +4985,8 @@ def search_api():
     # 3. Search Posts
     if search_type in ['all', 'posts']:
         post_query = {'comment': {'$regex': safe_q, '$options': 'i'}, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
+        if blocked_or_muted:
+            post_query['username'] = {'$nin': list(blocked_or_muted)}
         post_matches = list(db.posts.find(post_query).sort([('date', -1)]).limit(limit))
         results['posts'] = enrich_posts_metadata(post_matches, current_username)
 
