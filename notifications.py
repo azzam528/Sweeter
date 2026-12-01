@@ -28,13 +28,14 @@ def create_notification(
 
     recipient = str(recipient).strip()
     actor = str(actor).strip()
+    notif_type_clean = str(notif_type).strip().lower()
 
-    # Cegah self-notification
-    if recipient == actor:
+    # Cegah self-notification (kecuali ringkasan sistem 'poll_closed')
+    if recipient == actor and notif_type_clean != 'poll_closed':
         return None
 
     # Cegah notifikasi jika terdapat relasi block antara recipient dan actor
-    if has_block_relation(recipient, actor):
+    if actor != 'system' and has_block_relation(recipient, actor):
         return None
 
     notif_type = str(notif_type).strip().lower()
@@ -142,6 +143,27 @@ def create_notification(
             )
             return str(existing['_id'])
 
+    # 7. Deduplikasi Poll Vote: maksimal 1 notifikasi per pemilih per polling agar perubahan suara tidak spam
+    elif notif_type == 'poll_vote' and post_id:
+        existing = db.notifications.find_one({
+            'recipient': recipient,
+            'actor': actor,
+            'type': 'poll_vote',
+            'post_id': post_id
+        })
+        if existing:
+            return str(existing['_id'])
+
+    # 8. Deduplikasi Poll Closed: maksimal 1 ringkasan penutupan per polling
+    elif notif_type == 'poll_closed' and post_id:
+        existing = db.notifications.find_one({
+            'recipient': recipient,
+            'type': 'poll_closed',
+            'post_id': post_id
+        })
+        if existing:
+            return str(existing['_id'])
+
     # Generate pesan default jika tidak disertakan
     if not message:
         if notif_type == 'follow':
@@ -177,6 +199,10 @@ def create_notification(
             message = "mengundang Anda bergabung ke komunitas."
         elif notif_type == 'community_request_approved':
             message = "menyetujui permintaan bergabung Anda ke komunitas."
+        elif notif_type == 'poll_vote':
+            message = "memberikan suara pada polling Anda."
+        elif notif_type == 'poll_closed':
+            message = "Polling Anda telah berakhir."
         else:
             message = "berinteraksi dengan akun Anda."
 
@@ -252,7 +278,7 @@ def get_user_notifications(username: str, cursor: str = None, limit: int = 20):
     post_ids = [ObjectId(n['post_id']) for n in notif_docs if n.get('post_id') and ObjectId.is_valid(n['post_id'])]
     posts_map = {}
     if post_ids:
-        post_cursor = db.posts.find({'_id': {'$in': post_ids}}, {'comment': 1, 'images': 1})
+        post_cursor = db.posts.find({'_id': {'$in': post_ids}}, {'comment': 1, 'images': 1, 'post_type': 1, 'poll.question': 1})
         posts_map = {str(p['_id']): p for p in post_cursor}
 
     enriched_notifs = []
@@ -264,12 +290,14 @@ def get_user_notifications(username: str, cursor: str = None, limit: int = 20):
 
         post_snippet = None
         if post_doc:
-            full_comment = post_doc.get('comment') or ''
+            full_comment = post_doc.get('comment') or (post_doc.get('poll') or {}).get('question') or ''
             if full_comment:
                 post_snippet = full_comment[:60] + ('...' if len(full_comment) > 60 else '')
             elif post_doc.get('images'):
                 img_count = len(post_doc.get('images') or [])
                 post_snippet = f"[{img_count} Gambar]"
+
+        default_actor_name = 'Sweeter Polls' if n.get('actor') == 'system' else n.get('actor')
 
         enriched_notifs.append({
             '_id': nid,
@@ -287,7 +315,7 @@ def get_user_notifications(username: str, cursor: str = None, limit: int = 20):
             'is_read': bool(n.get('is_read', False)),
             'actor_info': {
                 'username': n.get('actor'),
-                'profile_name': actor_data.get('profile_name', n.get('actor')),
+                'profile_name': actor_data.get('profile_name', default_actor_name),
                 'profile_pic_real': actor_data.get('profile_pic_real', 'profile_pics/profile_placeholder.png')
             }
         })
@@ -391,3 +419,17 @@ def mark_dm_notifications_read(username: str, conversation_id: str) -> int:
         {'$set': {'is_read': True}}
     )
     return getattr(result, 'modified_count', 0)
+
+
+def cleanup_poll_vote_notification(recipient: str, actor: str, post_id: str) -> int:
+    """Menghapus notifikasi suara polling yang belum dibaca saat pemilih mencabut suaranya."""
+    if not recipient or not actor or not post_id:
+        return 0
+    result = db.notifications.delete_many({
+        'recipient': recipient,
+        'actor': actor,
+        'type': 'poll_vote',
+        'post_id': str(post_id),
+        'is_read': False
+    })
+    return getattr(result, 'deleted_count', 0)

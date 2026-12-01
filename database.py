@@ -128,6 +128,12 @@ def init_indexes():
         db.profile_visits.create_index([("dedup_key", 1)], unique=True)
         db.profile_visits.create_index([("profile_user_id", 1), ("created_at", -1)])
         db.daily_analytics.create_index([("user_id", 1), ("date", -1)], unique=True)
+        # 34. Index untuk Polls & Voting System
+        db.poll_votes.create_index([("poll_post_id", 1), ("user_id", 1)], unique=True)
+        db.poll_votes.create_index([("poll_post_id", 1), ("option_id", 1)])
+        db.poll_votes.create_index([("poll_post_id", 1), ("created_at", -1)])
+        db.poll_votes.create_index([("user_id", 1), ("created_at", -1)])
+        db.posts.create_index([("post_type", 1), ("poll.ends_at", 1)])
     except Exception as e:
         print(f"Warning saat inisialisasi index MongoDB: {e}")
 
@@ -503,5 +509,71 @@ def can_view_user_content(viewer: str, target_author: str) -> bool:
             return False
         return is_following(viewer, target_author)
     return True
+
+
+def calculate_poll_percentages(counts: list) -> list:
+    """
+    Menghitung persentase setiap opsi polling dengan metode Hamilton (largest-remainder)
+    pada resolusi 0.1% sehingga:
+    - Jika total_votes == 0, semua opsi bernilai 0.0
+    - Total seluruh persentase konsisten tepat 100.0 (tidak pernah > 100%)
+    """
+    if not counts:
+        return []
+    clean_counts = [max(0, int(c or 0)) for c in counts]
+    total = sum(clean_counts)
+    if total <= 0:
+        return [0.0 for _ in clean_counts]
+
+    total_tenths = 1000
+    exact_tenths = [(c * total_tenths) / total for c in clean_counts]
+    base_tenths = [int(val) for val in exact_tenths]
+    remainder = total_tenths - sum(base_tenths)
+
+    if remainder > 0:
+        order = sorted(
+            range(len(clean_counts)),
+            key=lambda idx: (-(exact_tenths[idx] - base_tenths[idx]), idx)
+        )
+        for idx in order[:remainder]:
+            base_tenths[idx] += 1
+
+    return [round(val / 10.0, 1) for val in base_tenths]
+
+
+def batch_aggregate_poll_votes(poll_post_ids: list) -> dict:
+    """
+    Mengagregasi jumlah suara per opsi untuk sekumpulan poll_post_id dalam satu query MongoDB
+    tanpa N+1 query loop.
+    Mengembalikan dict {post_id: {option_id: count}}.
+    """
+    result = {str(pid): {} for pid in (poll_post_ids or []) if pid}
+    if not result or not hasattr(db, "poll_votes"):
+        return result
+
+    pipeline = [
+        {"$match": {"poll_post_id": {"$in": list(result.keys())}}},
+        {"$group": {
+            "_id": {"post_id": "$poll_post_id", "option_id": "$option_id"},
+            "count": {"$sum": 1},
+        }},
+    ]
+    try:
+        for row in db.poll_votes.aggregate(pipeline):
+            gid = row.get("_id")
+            if isinstance(gid, dict):
+                pid = str(gid.get("post_id", ""))
+                oid = str(gid.get("option_id", ""))
+                if pid in result and oid:
+                    result[pid][oid] = int(row.get("count", 0))
+    except Exception:
+        # Fallback aman jika dijalankan terhadap mock collection sederhana tanpa compound _id
+        for v in db.poll_votes.find({"poll_post_id": {"$in": list(result.keys())}}):
+            pid = str(v.get("poll_post_id", ""))
+            oid = str(v.get("option_id", ""))
+            if pid in result and oid:
+                result[pid][oid] = result[pid].get(oid, 0) + 1
+    return result
+
 
 

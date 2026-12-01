@@ -372,6 +372,22 @@ function render_post_card(post, isStitch) {
 
   let post_images_html = render_post_images_html(display_images, image_gallery_key, false);
 
+  const poll_source_post = (post_type === 'repost' && orig && !orig.is_deleted) ? orig : post;
+  let post_poll_html = '';
+  if (poll_source_post && poll_source_post.post_type === 'poll' && poll_source_post.poll) {
+    post_poll_html = render_poll_card_html(poll_source_post, target_post_id, isStitch);
+  }
+
+  if (post_type === 'quote' && orig && !orig.is_deleted && orig.post_type === 'poll' && orig.poll) {
+    const qPoll = orig.poll;
+    const qPollBadge = `<div class="mt-2 pt-2 border-t border-outline-variant/40 flex items-center justify-between text-[11px] text-on-surface-variant"><span><i class="fa fa-bar-chart mr-1"></i>Polling · ${Number(qPoll.total_votes || 0)} suara</span><span>${qPoll.is_closed ? 'Ditutup' : 'Aktif'}</span></div>`;
+    quote_embed_stitch = quote_embed_stitch.replace('</div>\n      `;', '');
+    if (quote_embed_stitch.lastIndexOf('</div>') !== -1) {
+      const idx = quote_embed_stitch.lastIndexOf('</div>');
+      quote_embed_stitch = quote_embed_stitch.slice(0, idx) + qPollBadge + quote_embed_stitch.slice(idx);
+    }
+  }
+
   const displayCommSlug = (post_type === 'repost' && orig) ? orig.community_slug : post.community_slug;
   const displayCommName = (post_type === 'repost' && orig) ? orig.community_name : post.community_name;
   let community_pill_html = '';
@@ -450,6 +466,9 @@ function render_post_card(post, isStitch) {
 
       <!-- Post Media -->
       <div id="post-media-${post['_id']}">${post_images_html}</div>
+
+      <!-- Post Poll -->
+      <div id="post-poll-container-${target_post_id}" data-poll-post-id="${escapeHtml(target_post_id)}">${post_poll_html}</div>
 
       ${quote_embed_stitch}
 
@@ -594,6 +613,7 @@ function render_post_card(post, isStitch) {
               ${comment_escaped}
             </p>
             <div id="post-media-${post['_id']}">${post_images_html}</div>
+            <div id="post-poll-container-${target_post_id}" data-poll-post-id="${escapeHtml(target_post_id)}">${post_poll_html}</div>
             ${quote_embed_bulma}
             ${post_type !== 'repost' ? `
             <div id="edit-box-${post['_id']}" class="is-hidden mb-3">
@@ -2182,6 +2202,14 @@ function render_notification_item(notif) {
     typeIcon = 'mail';
     typeBg = 'bg-primary-container text-on-primary';
     targetUrl = notif.conversation_id ? `/messages?conversation_id=${encodeURIComponent(notif.conversation_id)}` : '/messages';
+  } else if (notif.type === 'poll_vote') {
+    typeIcon = 'how_to_vote';
+    typeBg = 'bg-primary-container text-on-primary';
+    targetUrl = notif.post_exists && notif.post_id ? `/post/${encodeURIComponent(notif.post_id)}` : 'javascript:void(0)';
+  } else if (notif.type === 'poll_closed') {
+    typeIcon = 'poll';
+    typeBg = 'bg-secondary text-white';
+    targetUrl = notif.post_exists && notif.post_id ? `/post/${encodeURIComponent(notif.post_id)}` : 'javascript:void(0)';
   }
 
   let postSnippetHtml = '';

@@ -307,6 +307,39 @@
                 <div id="post-image-preview-grid" class="composer-preview-grid"></div>
               </div>
 
+              <!-- Poll Builder Panel (Hidden by default) -->
+              <div id="post-poll-builder" class="hidden mt-space-sm p-space-md rounded-xl bg-surface-container-low/80 border border-outline-variant/50">
+                <div class="flex items-center justify-between mb-space-sm">
+                  <div class="flex items-center gap-1.5 text-primary font-label-md text-label-md font-semibold">
+                    <span class="material-symbols-outlined text-[18px]">poll</span>
+                    <span>Buat Polling</span>
+                  </div>
+                  <button type="button" onclick="toggle_composer_poll_mode(false)" class="font-caption text-caption text-error hover:underline border-0 bg-transparent cursor-pointer p-0">
+                    Hapus Polling
+                  </button>
+                </div>
+
+                <div id="poll-options-inputs" class="flex flex-col gap-2 mb-space-sm"></div>
+
+                <div class="flex items-center justify-between gap-2 flex-wrap pt-1">
+                  <button type="button" id="poll-add-option-btn" onclick="add_poll_option_input()" class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border border-outline-variant/50 cursor-pointer">
+                    <span class="material-symbols-outlined text-[16px]">add</span>
+                    <span>Tambah Pilihan (Maks. 6)</span>
+                  </button>
+                  <div class="flex items-center gap-2">
+                    <label for="poll-duration-select" class="font-caption text-caption text-on-surface-variant">Durasi:</label>
+                    <select id="poll-duration-select" class="px-2.5 py-1 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container">
+                      <option value="1h">1 Jam</option>
+                      <option value="6h">6 Jam</option>
+                      <option value="12h">12 Jam</option>
+                      <option value="24h" selected>24 Jam</option>
+                      <option value="3d">3 Hari</option>
+                      <option value="7d">7 Hari</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
               <!-- Hidden File Input -->
               <input id="post-image-input"
                      type="file"
@@ -323,6 +356,14 @@
                           title="Unggah Gambar (JPG, PNG, WebP · Maks. 4 gambar, 5 MB/gambar)">
                     <span class="material-symbols-outlined text-[20px]">image</span>
                     <span class="font-label-sm text-label-sm">Foto</span>
+                  </button>
+                  <button type="button"
+                          id="post-poll-toggle-btn"
+                          onclick="toggle_composer_poll_mode()"
+                          class="flex items-center gap-1.5 px-space-sm py-1.5 hover:bg-surface-container hover:text-primary transition-colors rounded-full border-0 bg-transparent cursor-pointer text-on-surface-variant"
+                          title="Buat Polling (2-6 pilihan)">
+                    <span class="material-symbols-outlined text-[20px]">poll</span>
+                    <span class="font-label-sm text-label-sm">Polling</span>
                   </button>
                   <select id="post-community-select"
                           aria-label="Pilih target audiens"
@@ -431,9 +472,9 @@
       load_composer_communities();
     }
 
-    // Allow pressing Enter (without Shift) in textarea to submit
+    // Allow pressing Enter (without Shift) in textarea to submit (disabled in poll mode so user can fill options)
     $('#post-textarea').on('keydown', function (e) {
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey && !window.composerPollMode) {
         e.preventDefault();
         $('#post-submit-btn').trigger('click');
       }

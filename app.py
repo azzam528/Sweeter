@@ -51,6 +51,8 @@ from database import (
     has_pending_follow_request,
     get_pending_follow_requests_count,
     can_view_user_content,
+    calculate_poll_percentages,
+    batch_aggregate_poll_votes,
 )
 from notifications import (
     create_notification,
@@ -62,6 +64,7 @@ from notifications import (
     mark_dm_notifications_read,
     cleanup_comment_reaction_notification,
     cleanup_notifications_for_comment,
+    cleanup_poll_vote_notification,
 )
 
 load_dotenv()
@@ -780,13 +783,245 @@ def _private_post_visibility_filter(current_username: str = None) -> dict:
     return {"community_visibility": {"$ne": "private"}}
 
 
-def _create_published_post(user_info: dict, comment_text: str, date_str: str = None, images_list: list = None, community: dict = None, privacy: str = 'public') -> dict:
+POLL_MIN_OPTIONS = 2
+POLL_MAX_OPTIONS = 6
+POLL_MAX_QUESTION_LEN = 500
+POLL_MAX_OPTION_LEN = 100
+POLL_MIN_DURATION_MINUTES = 5
+POLL_MAX_DURATION_MINUTES = 7 * 24 * 60  # 7 hari (10.080 menit)
+POLL_PRESET_MINUTES = {
+    '1h': 60,
+    '6h': 360,
+    '12h': 720,
+    '24h': 1440,
+    '1d': 1440,
+    '3d': 4320,
+    '7d': 10080,
+}
+
+
+def _parse_poll_duration_minutes(duration_raw=None, duration_hours_raw=None, duration_minutes_raw=None) -> int:
+    """Memvalidasi dan mengonversi durasi polling menjadi satuan menit (5 menit s/d 7 hari)."""
+    if duration_minutes_raw is not None and str(duration_minutes_raw).strip() != '':
+        if isinstance(duration_minutes_raw, bool):
+            raise ValueError('Durasi polling tidak valid.')
+        try:
+            minutes = int(str(duration_minutes_raw).strip())
+        except (TypeError, ValueError):
+            raise ValueError('Durasi menit polling harus berupa angka bulat.')
+        if minutes < POLL_MIN_DURATION_MINUTES or minutes > POLL_MAX_DURATION_MINUTES:
+            raise ValueError('Durasi polling harus antara 5 menit hingga 7 hari.')
+        return minutes
+
+    if duration_hours_raw is not None and str(duration_hours_raw).strip() != '':
+        if isinstance(duration_hours_raw, bool):
+            raise ValueError('Durasi polling tidak valid.')
+        try:
+            hours = float(str(duration_hours_raw).strip())
+        except (TypeError, ValueError):
+            raise ValueError('Durasi jam polling harus berupa angka valid.')
+        minutes = int(round(hours * 60))
+        if hours <= 0 or minutes < POLL_MIN_DURATION_MINUTES or minutes > POLL_MAX_DURATION_MINUTES:
+            raise ValueError('Durasi polling harus antara 5 menit hingga 7 hari.')
+        return minutes
+
+    if duration_raw is not None and str(duration_raw).strip() != '':
+        key = str(duration_raw).strip().lower()
+        if key in POLL_PRESET_MINUTES:
+            return POLL_PRESET_MINUTES[key]
+        if key.isdigit():
+            minutes = int(key)
+            if POLL_MIN_DURATION_MINUTES <= minutes <= POLL_MAX_DURATION_MINUTES:
+                return minutes
+        raise ValueError('Durasi polling tidak valid. Gunakan 1h, 6h, 12h, 24h, 3d, 7d, atau menit antara 5-10080.')
+
+    return 1440  # Default 24 jam
+
+
+def _validate_and_build_poll_data(question_raw, options_raw, duration_minutes: int, now_dt=None) -> dict:
+    """Memvalidasi pertanyaan, opsi pilihan (2-6 opsi unik non-kosong), dan timestamp penutupan polling."""
+    if not isinstance(question_raw, str) or not question_raw.strip():
+        raise ValueError('Pertanyaan polling wajib diisi.')
+    question_clean = question_raw.strip()
+    if len(question_clean) > POLL_MAX_QUESTION_LEN:
+        raise ValueError(f'Panjang pertanyaan polling maksimal {POLL_MAX_QUESTION_LEN} karakter.')
+
+    if isinstance(options_raw, str):
+        import json as _json
+        try:
+            options_raw = _json.loads(options_raw)
+        except Exception:
+            raise ValueError('Format opsi pilihan polling tidak valid.')
+
+    if not isinstance(options_raw, list):
+        raise ValueError('Daftar opsi pilihan polling harus berupa array.')
+
+    if len(options_raw) < POLL_MIN_OPTIONS:
+        raise ValueError(f'Polling membutuhkan minimal {POLL_MIN_OPTIONS} opsi pilihan.')
+    if len(options_raw) > POLL_MAX_OPTIONS:
+        raise ValueError(f'Polling maksimal memiliki {POLL_MAX_OPTIONS} opsi pilihan.')
+
+    clean_options = []
+    seen_normalized = set()
+    for idx, item in enumerate(options_raw):
+        text = item.get('text') if isinstance(item, dict) else item
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f'Opsi polling ke-{idx + 1} tidak boleh kosong.')
+        text_clean = text.strip()
+        if len(text_clean) > POLL_MAX_OPTION_LEN:
+            raise ValueError(f'Panjang setiap opsi polling maksimal {POLL_MAX_OPTION_LEN} karakter.')
+        normalized = re.sub(r'\s+', ' ', text_clean).lower()
+        if normalized in seen_normalized:
+            raise ValueError('Opsi pilihan polling tidak boleh duplikat.')
+        seen_normalized.add(normalized)
+        clean_options.append({
+            'id': f'opt_{idx + 1}',
+            'text': text_clean,
+        })
+
+    base_now = now_dt or datetime.now(timezone.utc)
+    if base_now.tzinfo is None:
+        base_now = base_now.replace(tzinfo=timezone.utc)
+    ends_dt = base_now + timedelta(minutes=int(duration_minutes))
+
+    return {
+        'question': question_clean,
+        'options': clean_options,
+        'duration_minutes': int(duration_minutes),
+        'created_at': base_now.isoformat(),
+        'ends_at': ends_dt.isoformat(),
+        'status': 'open',
+    }
+
+
+def _compute_poll_runtime_state(poll_raw: dict, now_dt=None) -> tuple:
+    """Menentukan status aktual polling (open/closed) dan sisa detik secara server-side dari ends_at UTC."""
+    now_utc = now_dt or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    ends_dt = _parse_iso_dt((poll_raw or {}).get('ends_at', ''))
+    if not ends_dt:
+        return 'closed', True, 0
+    if ends_dt.tzinfo is None:
+        ends_dt = ends_dt.replace(tzinfo=timezone.utc)
+    diff = (ends_dt - now_utc).total_seconds()
+    if diff <= 0:
+        return 'closed', True, 0
+    return 'open', False, int(diff)
+
+
+def _sync_closed_poll_status_and_notify(post_doc: dict, total_votes: int):
     """
-    Helper terpusat untuk memvalidasi dan membuat dokumen postingan publik/komunitas di db.posts.
-    Digunakan bersama oleh POST /posting, POST /api/communities/<id>/posts, dan POST /api/drafts/<draft_id>/publish.
+    Memperbarui status polling menjadi 'closed' secara atomik di MongoDB dan mengirimkan
+    notifikasi ringkasan penutupan satu kali (aman untuk multi-worker Gunicorn).
+    """
+    pid_obj = post_doc.get('_id')
+    if isinstance(pid_obj, str) and ObjectId.is_valid(pid_obj):
+        pid_obj = ObjectId(pid_obj)
+    if not pid_obj:
+        return
+    pid_str = str(pid_obj)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        res = db.posts.update_one(
+            {'_id': pid_obj, 'post_type': 'poll', 'poll.status': {'$ne': 'closed'}},
+            {'$set': {'poll.status': 'closed', 'poll.closed_at': now_iso}}
+        )
+        if getattr(res, 'modified_count', 0) == 1:
+            author = post_doc.get('username')
+            if author:
+                create_notification(
+                    recipient=author,
+                    actor='system',
+                    notif_type='poll_closed',
+                    post_id=pid_str,
+                    message=f"Polling Anda telah berakhir dengan total {total_votes} suara."
+                )
+    except Exception:
+        pass
+
+
+def _build_enriched_poll_payload(
+    post_doc: dict,
+    vote_counts_map: dict,
+    my_vote_option_id: str = None,
+    current_username: str = None,
+    now_dt=None,
+    sync_closure: bool = False
+) -> dict:
+    """Membangun representasi payload polling lengkap dengan persentase akurat dan status server-side."""
+    poll_raw = post_doc.get('poll') if isinstance(post_doc.get('poll'), dict) else {}
+    raw_options = poll_raw.get('options') if isinstance(poll_raw.get('options'), list) else []
+
+    status_str, is_closed, remaining_seconds = _compute_poll_runtime_state(poll_raw, now_dt=now_dt)
+
+    counts = []
+    valid_options = []
+    for opt in raw_options:
+        if not isinstance(opt, dict) or not opt.get('id'):
+            continue
+        oid = str(opt['id'])
+        cnt = int((vote_counts_map or {}).get(oid, 0))
+        counts.append(cnt)
+        valid_options.append({'id': oid, 'text': opt.get('text', '')})
+
+    total_votes = sum(counts)
+    percentages = calculate_poll_percentages(counts)
+
+    if sync_closure and is_closed and poll_raw.get('status') != 'closed':
+        _sync_closed_poll_status_and_notify(post_doc, total_votes)
+
+    enriched_options = []
+    for opt, cnt, pct in zip(valid_options, counts, percentages):
+        enriched_options.append({
+            'id': opt['id'],
+            'text': opt['text'],
+            'votes': cnt,
+            'percentage': pct,
+        })
+
+    is_owner = bool(current_username and post_doc.get('username') == current_username)
+    can_vote = bool(current_username and not is_closed and not is_owner)
+
+    return {
+        'question': poll_raw.get('question') or post_doc.get('comment', ''),
+        'options': enriched_options,
+        'total_votes': total_votes,
+        'duration_minutes': poll_raw.get('duration_minutes'),
+        'created_at': poll_raw.get('created_at') or post_doc.get('date', ''),
+        'ends_at': poll_raw.get('ends_at', ''),
+        'status': status_str,
+        'is_closed': is_closed,
+        'remaining_seconds': remaining_seconds,
+        'user_vote': my_vote_option_id,
+        'has_voted': bool(my_vote_option_id),
+        'is_owner': is_owner,
+        'can_vote': can_vote,
+    }
+
+
+def _create_published_post(
+    user_info: dict,
+    comment_text: str,
+    date_str: str = None,
+    images_list: list = None,
+    community: dict = None,
+    privacy: str = 'public',
+    post_type: str = None,
+    poll_data: dict = None,
+) -> dict:
+    """
+    Helper terpusat untuk memvalidasi dan membuat dokumen postingan publik/komunitas/polling di db.posts.
+    Digunakan bersama oleh POST /posting, POST /api/polls, POST /api/communities/<id>/posts, dan POST /api/drafts/<draft_id>/publish.
     """
     comment_clean = (comment_text or '').strip() if isinstance(comment_text, str) else ''
     images_clean = list(images_list) if isinstance(images_list, list) else []
+
+    if post_type == 'poll':
+        if not isinstance(poll_data, dict):
+            raise ValueError('Data polling tidak valid.')
+        if not comment_clean:
+            comment_clean = poll_data.get('question', '').strip()
 
     if not comment_clean and len(images_clean) == 0:
         raise ValueError('Isi postingan atau minimal satu gambar wajib diisi.')
@@ -810,6 +1045,9 @@ def _create_published_post(user_info: dict, comment_text: str, date_str: str = N
         'images': images_clean,
         'privacy': privacy_clean,
     }
+    if post_type == 'poll' and poll_data:
+        doc['post_type'] = 'poll'
+        doc['poll'] = poll_data
     if community:
         doc['community_id'] = str(community['_id'])
         doc['community_name'] = community.get('name', '')
@@ -819,6 +1057,360 @@ def _create_published_post(user_info: dict, comment_text: str, date_str: str = N
     res = db.posts.insert_one(doc)
     doc['_id'] = str(res.inserted_id)
     return doc
+
+
+def _extract_poll_inputs_from_request(json_body=None, fallback_comment: str = ''):
+    """
+    Mengekstrak dan memvalidasi parameter polling dari JSON body atau multipart/form-data.
+    Mengembalikan dict poll tervalidasi.
+    """
+    if json_body is not None:
+        if 'question' in json_body or 'poll_question' in json_body:
+            question_raw = json_body.get('question') if 'question' in json_body else json_body.get('poll_question')
+        else:
+            question_raw = fallback_comment
+
+        options_raw = (
+            json_body.get('options')
+            if 'options' in json_body
+            else json_body.get('poll_options')
+        )
+        duration_raw = json_body.get('duration') or json_body.get('poll_duration')
+        duration_hours_raw = json_body.get('duration_hours') or json_body.get('poll_duration_hours')
+        duration_minutes_raw = json_body.get('duration_minutes') or json_body.get('poll_duration_minutes')
+    else:
+        if 'question' in request.form or 'poll_question' in request.form:
+            question_raw = request.form.get('question') if 'question' in request.form else request.form.get('poll_question')
+        else:
+            question_raw = fallback_comment
+
+        options_raw = None
+        for key in ('options', 'poll_options', 'options[]', 'poll_options[]'):
+            vals = request.form.getlist(key)
+            if vals:
+                if len(vals) == 1 and vals[0].strip().startswith('['):
+                    options_raw = vals[0].strip()
+                else:
+                    options_raw = vals
+                break
+        duration_raw = request.form.get('duration') or request.form.get('poll_duration')
+        duration_hours_raw = request.form.get('duration_hours') or request.form.get('poll_duration_hours')
+        duration_minutes_raw = request.form.get('duration_minutes') or request.form.get('poll_duration_minutes')
+
+    duration_minutes = _parse_poll_duration_minutes(
+        duration_raw=duration_raw,
+        duration_hours_raw=duration_hours_raw,
+        duration_minutes_raw=duration_minutes_raw,
+    )
+    return _validate_and_build_poll_data(question_raw, options_raw, duration_minutes)
+
+
+def _create_poll_post_from_request(user_info: dict, override_community: dict = None):
+    """Helper terpusat untuk memvalidasi dan menyimpan postingan polling dari JSON atau form-data."""
+    json_body = request.get_json(silent=True) if request.is_json else None
+
+    if json_body is not None:
+        comment_receive = (json_body.get('comment') or json_body.get('comment_give') or '').strip()
+        date_receive = json_body.get('date_give') or datetime.now(timezone.utc).isoformat()
+        privacy_receive = (json_body.get('privacy') or json_body.get('privacy_give') or user_info.get('default_post_privacy') or 'public').strip().lower()
+        community_id_raw = (json_body.get('community_id') or '').strip()
+        community_slug_raw = (json_body.get('community_slug') or '').strip().lower()
+    else:
+        comment_receive = (request.form.get('comment_give') or request.form.get('comment') or '').strip()
+        date_receive = request.form.get('date_give') or datetime.now(timezone.utc).isoformat()
+        privacy_receive = (request.form.get('privacy_give') or request.form.get('privacy') or user_info.get('default_post_privacy') or 'public').strip().lower()
+        community_id_raw = (request.form.get('community_id') or '').strip()
+        community_slug_raw = (request.form.get('community_slug') or '').strip().lower()
+
+    target_community = override_community
+    if not target_community and (community_id_raw or community_slug_raw):
+        if not hasattr(db, 'communities'):
+            return jsonify({'result': 'fail', 'msg': 'Community module unavailable'}), 500
+        if community_id_raw:
+            if not ObjectId.is_valid(community_id_raw):
+                return jsonify({'result': 'fail', 'msg': 'Invalid community ID format'}), 400
+            target_community = db.communities.find_one({'_id': ObjectId(community_id_raw)})
+        else:
+            target_community = db.communities.find_one({'slug': community_slug_raw})
+        if not target_community:
+            return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
+        if not _is_community_member(str(target_community['_id']), user_info.get('username')):
+            return jsonify({'result': 'fail', 'msg': 'Anda harus bergabung dengan komunitas ini untuk membuat postingan di dalamnya.'}), 403
+
+    try:
+        poll_data = _extract_poll_inputs_from_request(json_body=json_body, fallback_comment=comment_receive)
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    raw_files = []
+    for key in ('images', 'images[]', 'file_give'):
+        raw_files.extend(request.files.getlist(key))
+
+    if len(raw_files) > MAX_POST_IMAGES_COUNT:
+        return jsonify({
+            'result': 'fail',
+            'msg': f'Maksimal {MAX_POST_IMAGES_COUNT} gambar dalam satu postingan.'
+        }), 400
+
+    if len(comment_receive) > 5000:
+        return jsonify({
+            'result': 'fail',
+            'msg': 'Panjang postingan melebihi batas maksimal 5000 karakter.'
+        }), 400
+
+    validated_payloads = []
+    for file_item in raw_files:
+        try:
+            validated_payloads.append(validate_post_image_file(file_item))
+        except ValueError as err:
+            return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    saved_images = []
+    try:
+        for data_bytes, ext, mime_type, _size in validated_payloads:
+            saved_images.append(save_post_image_file(data_bytes, ext, mime_type))
+
+        created_doc = _create_published_post(
+            user_info=user_info,
+            comment_text=comment_receive or poll_data['question'],
+            date_str=date_receive,
+            images_list=saved_images,
+            community=target_community,
+            privacy=privacy_receive,
+            post_type='poll',
+            poll_data=poll_data,
+        )
+        enriched_list = enrich_posts_metadata([db.posts.find_one({'_id': ObjectId(created_doc['_id'])})], user_info.get('username'))
+        return jsonify({
+            'result': 'success',
+            'msg': 'Polling berhasil dibuat',
+            'post_id': created_doc['_id'],
+            'post': enriched_list[0] if enriched_list else created_doc,
+            'images': saved_images,
+            'community_id': created_doc.get('community_id'),
+        }), 201
+    except ValueError as verr:
+        for img in saved_images:
+            safe_delete_post_image(img.get('filename'), check_db_refs=False)
+        return jsonify({'result': 'fail', 'msg': str(verr)}), 400
+    except Exception as exc:
+        for img in saved_images:
+            safe_delete_post_image(img.get('filename'), check_db_refs=False)
+        return jsonify({'result': 'fail', 'msg': f'Gagal menyimpan polling: {exc}'}), 500
+
+
+@app.route('/api/polls', methods=['POST'])
+def create_poll_api():
+    """Endpoint pembuatan postingan polling baru oleh pengguna terautentikasi."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    user_info = db.users.find_one({'username': payload.get('id')})
+    if not user_info:
+        return jsonify({'result': 'fail', 'msg': 'User profile not found'}), 404
+
+    return _create_poll_post_from_request(user_info)
+
+
+@app.route('/api/polls/<post_id>/vote', methods=['POST'])
+def vote_poll_api(post_id):
+    """
+    Endpoint pemberian atau perubahan suara pada polling terbuka:
+    - Memvalidasi autentikasi, akses postingan, kepemilikan, status aktif polling, dan ID opsi.
+    - Menolak pemilik polling memilih pada polling miliknya sendiri.
+    - Menggunakan operasi upsert atomik pada db.poll_votes (unique index poll_post_id + user_id).
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+
+    if post_doc.get('post_type') != 'poll' or not isinstance(post_doc.get('poll'), dict):
+        return jsonify({'result': 'fail', 'msg': 'Postingan ini bukan sebuah polling.'}), 400
+
+    if not _user_can_access_post(post_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki akses ke polling ini.'}), 403
+
+    if post_doc.get('username') == current_username:
+        return jsonify({'result': 'fail', 'msg': 'Pemilik polling tidak dapat memberikan suara pada polling miliknya sendiri.'}), 403
+
+    now_dt = datetime.now(timezone.utc)
+    _, is_closed, _ = _compute_poll_runtime_state(post_doc.get('poll'), now_dt=now_dt)
+    if is_closed:
+        counts_map = batch_aggregate_poll_votes([post_id]).get(post_id, {})
+        enriched_poll = _build_enriched_poll_payload(
+            post_doc, counts_map, my_vote_option_id=None, current_username=current_username, now_dt=now_dt, sync_closure=True
+        )
+        return jsonify({
+            'result': 'fail',
+            'msg': 'Polling ini sudah berakhir dan ditutup.',
+            'poll': enriched_poll,
+        }), 400
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    option_id = (
+        (json_body.get('option_id') or '') if json_body is not None else (request.form.get('option_id') or '')
+    )
+    if not isinstance(option_id, str) or not option_id.strip():
+        return jsonify({'result': 'fail', 'msg': 'option_id wajib diisi.'}), 400
+    option_id = option_id.strip()
+
+    valid_option_ids = {
+        str(opt.get('id'))
+        for opt in (post_doc['poll'].get('options') or [])
+        if isinstance(opt, dict) and opt.get('id')
+    }
+    if option_id not in valid_option_ids:
+        return jsonify({'result': 'fail', 'msg': 'Opsi pilihan polling tidak valid.'}), 400
+
+    existing_vote = db.poll_votes.find_one({'poll_post_id': post_id, 'user_id': current_username})
+    now_iso = now_dt.isoformat()
+
+    if existing_vote and existing_vote.get('option_id') == option_id:
+        action = 'unchanged'
+    elif existing_vote:
+        db.poll_votes.update_one(
+            {'poll_post_id': post_id, 'user_id': current_username},
+            {'$set': {'option_id': option_id, 'updated_at': now_iso}}
+        )
+        action = 'changed'
+    else:
+        try:
+            db.poll_votes.update_one(
+                {'poll_post_id': post_id, 'user_id': current_username},
+                {
+                    '$set': {'option_id': option_id, 'updated_at': now_iso},
+                    '$setOnInsert': {
+                        'poll_post_id': post_id,
+                        'user_id': current_username,
+                        'created_at': now_iso,
+                    }
+                },
+                upsert=True,
+            )
+            action = 'voted'
+        except DuplicateKeyError:
+            db.poll_votes.update_one(
+                {'poll_post_id': post_id, 'user_id': current_username},
+                {'$set': {'option_id': option_id, 'updated_at': now_iso}}
+            )
+            action = 'changed'
+
+    if action == 'voted':
+        create_notification(
+            recipient=post_doc.get('username'),
+            actor=current_username,
+            notif_type='poll_vote',
+            post_id=post_id,
+        )
+
+    counts_map = batch_aggregate_poll_votes([post_id]).get(post_id, {})
+    enriched_poll = _build_enriched_poll_payload(
+        post_doc, counts_map, my_vote_option_id=option_id, current_username=current_username, now_dt=now_dt
+    )
+
+    msg = 'Suara Anda berhasil dicatat.'
+    if action == 'changed':
+        msg = 'Pilihan suara Anda berhasil diubah.'
+    elif action == 'unchanged':
+        msg = 'Anda sudah memilih opsi ini.'
+
+    return jsonify({
+        'result': 'success',
+        'msg': msg,
+        'action': action,
+        'post_id': post_id,
+        'poll': enriched_poll,
+    }), 200
+
+
+@app.route('/api/polls/<post_id>/vote', methods=['DELETE'])
+@app.route('/api/polls/<post_id>/unvote', methods=['POST'])
+def remove_poll_vote_api(post_id):
+    """Membatalkan suara pengguna yang sedang login pada polling yang masih terbuka."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+
+    if post_doc.get('post_type') != 'poll' or not isinstance(post_doc.get('poll'), dict):
+        return jsonify({'result': 'fail', 'msg': 'Postingan ini bukan sebuah polling.'}), 400
+
+    if not _user_can_access_post(post_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki akses ke polling ini.'}), 403
+
+    now_dt = datetime.now(timezone.utc)
+    _, is_closed, _ = _compute_poll_runtime_state(post_doc.get('poll'), now_dt=now_dt)
+    if is_closed:
+        return jsonify({'result': 'fail', 'msg': 'Tidak dapat mencabut suara karena polling sudah berakhir.'}), 400
+
+    del_res = db.poll_votes.delete_one({'poll_post_id': post_id, 'user_id': current_username})
+    removed = getattr(del_res, 'deleted_count', 0) > 0
+    if removed:
+        cleanup_poll_vote_notification(post_doc.get('username'), current_username, post_id)
+
+    counts_map = batch_aggregate_poll_votes([post_id]).get(post_id, {})
+    enriched_poll = _build_enriched_poll_payload(
+        post_doc, counts_map, my_vote_option_id=None, current_username=current_username, now_dt=now_dt
+    )
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Suara Anda berhasil dibatalkan.' if removed else 'Anda belum memberikan suara pada polling ini.',
+        'removed': removed,
+        'post_id': post_id,
+        'poll': enriched_poll,
+    }), 200
+
+
+@app.route('/api/polls/<post_id>/results', methods=['GET'])
+def get_poll_results_api(post_id):
+    """Mengambil hasil agregasi polling terkini tanpa membocorkan identitas pemilih."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+
+    if post_doc.get('post_type') != 'poll' or not isinstance(post_doc.get('poll'), dict):
+        return jsonify({'result': 'fail', 'msg': 'Postingan ini bukan sebuah polling.'}), 400
+
+    if not _user_can_access_post(post_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki akses ke hasil polling ini.'}), 403
+
+    my_vote_doc = db.poll_votes.find_one({'poll_post_id': post_id, 'user_id': current_username}) if hasattr(db, 'poll_votes') else None
+    my_opt = my_vote_doc.get('option_id') if my_vote_doc else None
+    counts_map = batch_aggregate_poll_votes([post_id]).get(post_id, {})
+    enriched_poll = _build_enriched_poll_payload(
+        post_doc, counts_map, my_vote_option_id=my_opt, current_username=current_username, sync_closure=True
+    )
+
+    return jsonify({
+        'result': 'success',
+        'post_id': post_id,
+        'poll': enriched_poll,
+    }), 200
 
 
 @app.route('/posting', methods=['POST'])
@@ -838,6 +1430,14 @@ def posting():
     user_info = db.users.find_one({'username': payload.get('id')})
     if not user_info:
         return jsonify({'result': 'fail', 'msg': 'User profile not found'}), 404
+
+    # Jika postingan dikirim dalam mode polling, teruskan ke handler terpusat
+    is_poll_req = (
+        (request.form.get('post_type') or '').strip().lower() == 'poll'
+        or any(k in request.form for k in ('poll_options', 'poll_options[]', 'options', 'options[]'))
+    )
+    if is_poll_req:
+        return _create_poll_post_from_request(user_info)
 
     comment_receive = (request.form.get('comment_give') or request.form.get('comment') or '').strip()
     date_receive = request.form.get('date_give') or datetime.now(timezone.utc).isoformat()
@@ -959,6 +1559,8 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
     my_bookmarks = set()
     my_reposts = set()
     orig_posts_map = {}
+    poll_votes_map = {}
+    my_poll_votes = {}
 
     if all_query_ids:
         # 1. Ambil dokumen postingan asli untuk repost dan quote
@@ -966,6 +1568,17 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
             orig_obj_ids = [ObjectId(pid) for pid in set(orig_post_ids)]
             for op in db.posts.find({'_id': {'$in': orig_obj_ids}}):
                 orig_posts_map[str(op['_id'])] = op
+
+        # 1b. Batch agregasi suara polling (baik post utama maupun post asli pada repost/quote)
+        poll_ids_to_fetch = list({
+            str(p['_id']) for p in (list(posts) + list(orig_posts_map.values()))
+            if p.get('post_type') == 'poll'
+        })
+        if poll_ids_to_fetch and hasattr(db, 'poll_votes'):
+            poll_votes_map = batch_aggregate_poll_votes(poll_ids_to_fetch)
+            if current_username:
+                for pv in db.poll_votes.find({'poll_post_id': {'$in': poll_ids_to_fetch}, 'user_id': current_username}):
+                    my_poll_votes[str(pv.get('poll_post_id', ''))] = pv.get('option_id')
 
         # 2. Batch count komentar
         pipeline_comments = [
@@ -1044,6 +1657,14 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         op['is_mine'] = (op.get('username') == current_username)
         op['is_edited'] = bool(op.get('is_edited', False))
         op['images'] = op.get('images') if isinstance(op.get('images'), list) else []
+        if op.get('post_type') == 'poll' and isinstance(op.get('poll'), dict):
+            op['poll'] = _build_enriched_poll_payload(
+                op,
+                poll_votes_map.get(opid, {}),
+                my_vote_option_id=my_poll_votes.get(opid),
+                current_username=current_username,
+                sync_closure=True,
+            )
 
     for post in posts:
         pid = str(post['_id'])
@@ -1063,6 +1684,14 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         post['is_edited'] = bool(post.get('is_edited', False))
         post['images'] = post.get('images') if isinstance(post.get('images'), list) else []
         post['hashtags'] = post.get('hashtags') if ('hashtags' in post and post.get('hashtags') is not None) else extract_hashtags(post.get('comment', ''))
+        if post.get('post_type') == 'poll' and isinstance(post.get('poll'), dict):
+            post['poll'] = _build_enriched_poll_payload(
+                post,
+                poll_votes_map.get(pid, {}),
+                my_vote_option_id=my_poll_votes.get(pid),
+                current_username=current_username,
+                sync_closure=True,
+            )
 
         if post.get('original_post_id'):
             orig_id = str(post['original_post_id'])
@@ -2513,6 +3142,8 @@ def change_username():
     db.reports.update_many({'target_type': 'user', 'target_id': current_username}, {'$set': {'target_id': new_username}})
     if hasattr(db, 'community_members'):
         db.community_members.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
+    if hasattr(db, 'poll_votes'):
+        db.poll_votes.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
 
     user_doc = db.users.find_one({'username': new_username})
     new_payload = {
@@ -2789,6 +3420,8 @@ def delete_account():
         db.likes.delete_many({'post_id': {'$in': post_ids}})
         db.stars.delete_many({'post_id': {'$in': post_ids}})
         db.thumbs.delete_many({'post_id': {'$in': post_ids}})
+        if hasattr(db, 'poll_votes'):
+            db.poll_votes.delete_many({'poll_post_id': {'$in': post_ids}})
         for pid in post_ids:
             cleanup_notifications_for_post(pid)
 
@@ -2800,6 +3433,8 @@ def delete_account():
     db.likes.delete_many({'username': current_username})
     db.stars.delete_many({'username': current_username})
     db.thumbs.delete_many({'username': current_username})
+    if hasattr(db, 'poll_votes'):
+        db.poll_votes.delete_many({'user_id': current_username})
 
     # 4. Hapus relasi follow & follow requests
     db.follows.delete_many({'$or': [{'follower': current_username}, {'following': current_username}]})
@@ -3588,6 +4223,8 @@ def take_moderation_action(report_id):
             db.stars.delete_many({'post_id': target_id})
             db.thumbs.delete_many({'post_id': target_id})
             db.comments.delete_many({'post_id': target_id})
+            if hasattr(db, 'poll_votes'):
+                db.poll_votes.delete_many({'poll_post_id': target_id})
             db.posts.delete_many({'original_post_id': target_id, 'post_type': 'repost'})
             cleanup_notifications_for_post(target_id)
 
@@ -4322,6 +4959,8 @@ def delete_post_endpoint(post_id=None):
         db.comment_reactions.delete_many({'post_id': target_pid})
     if hasattr(db, 'post_impressions'):
         db.post_impressions.delete_many({'post_id': target_pid})
+    if hasattr(db, 'poll_votes'):
+        db.poll_votes.delete_many({'poll_post_id': target_pid})
     db.posts.delete_many({'original_post_id': target_pid, 'post_type': 'repost'})
     cleanup_notifications_for_post(target_pid)
 
@@ -6108,6 +6747,8 @@ def delete_community_api(identifier):
         db.stars.delete_many({'post_id': pid_str})
         db.thumbs.delete_many({'post_id': pid_str})
         db.comments.delete_many({'post_id': pid_str})
+        if hasattr(db, 'poll_votes'):
+            db.poll_votes.delete_many({'poll_post_id': pid_str})
         cleanup_notifications_for_post(pid_str)
         if p.get('post_type') != 'repost':
             for img in (p.get('images') or []):
@@ -6751,6 +7392,13 @@ def community_posts_api(identifier):
         return jsonify({'result': 'fail', 'msg': 'User profile not found'}), 404
 
     json_body = request.get_json(silent=True) if request.is_json else None
+    is_poll_comm = (
+        (json_body is not None and (json_body.get('post_type') == 'poll' or any(k in json_body for k in ('options', 'poll_options'))))
+        or (json_body is None and ((request.form.get('post_type') or '').strip().lower() == 'poll' or any(k in request.form for k in ('options', 'options[]', 'poll_options', 'poll_options[]'))))
+    )
+    if is_poll_comm:
+        return _create_poll_post_from_request(user_info, override_community=comm_doc)
+
     if json_body is not None:
         comment_receive = (json_body.get('comment') or json_body.get('comment_give') or '').strip()
         date_receive = json_body.get('date_give') or datetime.now(timezone.utc).isoformat()
@@ -7975,6 +8623,7 @@ def _batch_post_analytics_metrics(post_ids: list, cutoff_iso: str = None) -> dic
                 'reposts': 0,
                 'quotes': 0,
                 'bookmarks': 0,
+                'poll_votes': 0,
                 'total_engagement': 0,
             },
             'period': {
@@ -7988,6 +8637,7 @@ def _batch_post_analytics_metrics(post_ids: list, cutoff_iso: str = None) -> dic
                 'reposts': 0,
                 'quotes': 0,
                 'bookmarks': 0,
+                'poll_votes': 0,
                 'total_engagement': 0,
                 'legacy_untimestamped_reactions': 0,
             },
@@ -8065,6 +8715,16 @@ def _batch_post_analytics_metrics(post_ids: list, cutoff_iso: str = None) -> dic
         metrics[pid]['lifetime']['bookmarks'] += 1
         if _date_in_cutoff(bm.get('created_at', ''), cutoff_iso):
             metrics[pid]['period']['bookmarks'] += 1
+
+    # 6. Poll Votes (tidak dihitung sebagai reaksi/like)
+    if hasattr(db, 'poll_votes'):
+        for pv in db.poll_votes.find({'poll_post_id': {'$in': clean_ids}}):
+            pid = str(pv.get('poll_post_id', ''))
+            if pid not in metrics:
+                continue
+            metrics[pid]['lifetime']['poll_votes'] += 1
+            if _date_in_cutoff(pv.get('created_at', ''), cutoff_iso):
+                metrics[pid]['period']['poll_votes'] += 1
 
     # Hitung agregasi total_reactions, total_engagement, unique_viewers & engagement_rate
     for pid, data in metrics.items():
@@ -8381,7 +9041,7 @@ def get_post_analytics_api(post_id):
     m = metrics_map[pid]
 
     # Bangun deret performa harian dari event aktual bertimestamp
-    daily_buckets = defaultdict(lambda: {'impressions': 0, 'engagement': 0, 'comments': 0, 'reposts': 0, 'quotes': 0, 'bookmarks': 0, 'reactions': 0})
+    daily_buckets = defaultdict(lambda: {'impressions': 0, 'engagement': 0, 'comments': 0, 'reposts': 0, 'quotes': 0, 'bookmarks': 0, 'reactions': 0, 'poll_votes': 0})
     observed_days = []
     pub_day = _extract_utc_day(post_doc.get('date', ''))
     if pub_day:
@@ -8436,8 +9096,45 @@ def get_post_analytics_api(post_id):
                     daily_buckets[d]['reactions'] += 1
                     daily_buckets[d]['engagement'] += 1
 
+    if hasattr(db, 'poll_votes') and post_doc.get('post_type') == 'poll':
+        for pv in db.poll_votes.find({'poll_post_id': pid}):
+            created = pv.get('created_at')
+            if created and _date_in_cutoff(created, cutoff_iso):
+                d = _extract_utc_day(created)
+                if d:
+                    observed_days.append(d)
+                    daily_buckets[d]['poll_votes'] += 1
+
     axis = _build_date_axis(days=days, observed_dates=observed_days)
     performance_series = [{'date': d, **daily_buckets[d]} for d in axis]
+
+    poll_analytics_payload = None
+    if post_doc.get('post_type') == 'poll' and isinstance(post_doc.get('poll'), dict):
+        counts_map = batch_aggregate_poll_votes([pid]).get(pid, {})
+        enriched_poll = _build_enriched_poll_payload(
+            post_doc,
+            counts_map,
+            my_vote_option_id=None,
+            current_username=current_username,
+            sync_closure=True,
+        )
+        life_impr = m['lifetime']['impressions']
+        total_votes = enriched_poll['total_votes']
+        participation_rate = round((total_votes / life_impr) * 100.0, 2) if life_impr > 0 else None
+        poll_analytics_payload = {
+            'question': enriched_poll['question'],
+            'status': enriched_poll['status'],
+            'is_closed': enriched_poll['is_closed'],
+            'created_at': enriched_poll['created_at'],
+            'ends_at': enriched_poll['ends_at'],
+            'remaining_seconds': enriched_poll['remaining_seconds'],
+            'total_votes': total_votes,
+            'period_votes': m['period']['poll_votes'],
+            'unique_voters': total_votes,
+            'participation_rate': participation_rate,
+            'participation_rate_available': life_impr > 0,
+            'options': enriched_poll['options'],
+        }
 
     return jsonify({
         'result': 'success',
@@ -8453,6 +9150,7 @@ def get_post_analytics_api(post_id):
         },
         'lifetime': m['lifetime'],
         'period': m['period'],
+        'poll_analytics': poll_analytics_payload,
         'engagement_formula': '(Total Reactions [Likes + Stars + Thumbs] + Comments + Reposts + Quotes + Bookmarks) / Impressions * 100%',
         'performance_series': performance_series,
         'tracking_notes': {
@@ -8503,7 +9201,7 @@ def get_profile_analytics_api():
     batch = _batch_post_analytics_metrics(post_ids, cutoff_iso=cutoff_iso)
 
     def _agg_scope(scope_name: str) -> dict:
-        keys = ('impressions', 'likes', 'stars', 'thumbs', 'total_reactions', 'comments', 'reposts', 'quotes', 'bookmarks', 'total_engagement')
+        keys = ('impressions', 'likes', 'stars', 'thumbs', 'total_reactions', 'comments', 'reposts', 'quotes', 'bookmarks', 'poll_votes', 'total_engagement')
         out = {k: sum(item[scope_name][k] for item in batch.values()) for k in keys}
         impr = out['impressions']
         out['engagement_rate'] = round((out['total_engagement'] / impr) * 100.0, 2) if impr > 0 else None
@@ -8532,6 +9230,7 @@ def get_profile_analytics_api():
             'total_reposts_received': lifetime_agg['reposts'],
             'total_quotes_received': lifetime_agg['quotes'],
             'total_bookmarks_received': lifetime_agg['bookmarks'],
+            'total_poll_votes_received': lifetime_agg['poll_votes'],
             'total_engagement': lifetime_agg['total_engagement'],
             'engagement_rate': lifetime_agg['engagement_rate'],
             'engagement_rate_available': lifetime_agg['engagement_rate_available'],
@@ -8549,6 +9248,7 @@ def get_profile_analytics_api():
             'reposts_received': period_agg['reposts'],
             'quotes_received': period_agg['quotes'],
             'bookmarks_received': period_agg['bookmarks'],
+            'poll_votes_received': period_agg['poll_votes'],
             'total_engagement': period_agg['total_engagement'],
             'engagement_rate': period_agg['engagement_rate'],
             'engagement_rate_available': period_agg['engagement_rate_available'],
@@ -8707,6 +9407,7 @@ def get_profile_top_posts_api():
         enriched.append({
             '_id': pid,
             'comment': p.get('comment', ''),
+            'post_type': p.get('post_type', 'original'),
             'date': p.get('date', ''),
             'images_count': len(p.get('images') or []),
             'impressions': m['impressions'],
@@ -8715,6 +9416,7 @@ def get_profile_top_posts_api():
             'reposts': m['reposts'],
             'quotes': m['quotes'],
             'bookmarks': m['bookmarks'],
+            'poll_votes': m['poll_votes'],
             'total_reactions': m['total_reactions'],
             'total_engagement': m['total_engagement'],
             'engagement_rate': m['engagement_rate'],
