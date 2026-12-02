@@ -1,35 +1,58 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
-  <meta charset="utf-8"/>
-  <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+  <meta charset="utf-8" />
+  <meta content="width=device-width, initial-scale=1.0" name="viewport" />
   <title>Sweeter — Home</title>
 
   <!-- Google Fonts: Manrope + Material Symbols -->
-  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet"/>
-  <link href="https://fonts.googleapis.com" rel="preconnect"/>
-  <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200"
+    rel="stylesheet" />
+  <link href="https://fonts.googleapis.com" rel="preconnect" />
+  <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect" />
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&amp;display=swap"
+    rel="stylesheet" />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+    rel="stylesheet" />
 
   <!-- jQuery 3.4.1 + js-cookie -->
   <script src="https://ajax.googleapis.com/ajax/libs/jquery/3.4.1/jquery.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/js-cookie@2.2.1/src/js.cookie.min.js"></script>
 
   <!-- Sweeter custom CSS (comment system, etc.) -->
-  <link rel="stylesheet" href="{{ url_for('static', filename='mystyle.css') }}"/>
+  <link rel="stylesheet" href="{{ url_for('static', filename='mystyle.css') }}" />
   <!-- Font Awesome 4.7 -->
-  <link href="https://maxcdn.bootstrapcdn.com/font-awesome/4.7.0/css/font-awesome.min.css" rel="stylesheet"/>
+  <link href="https://maxcdn.bootstrapcdn.com/font-awesome/4.7.0/css/font-awesome.min.css" rel="stylesheet" />
 
   <!-- Tailwind CSS (Stitch-generated config) -->
   <style>
     @layer base {
-      html, body { margin: 0; padding: 0; }
-      body { overscroll-behavior: none; }
-      main > :first-child { margin-top: 0 !important; }
-      main > :last-child { margin-bottom: 0 !important; }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+      }
+
+      body {
+        overscroll-behavior: none;
+      }
+
+      main> :first-child {
+        margin-top: 0 !important;
+      }
+
+      main> :last-child {
+        margin-bottom: 0 !important;
+      }
     }
-    ::-webkit-scrollbar { display: none; }
+
+    ::-webkit-scrollbar {
+      display: none;
+    }
   </style>
   <script src="https://cdn.tailwindcss.com"></script>
   <script id="tailwind-config">
@@ -97,487 +120,539 @@
 
 <body class="bg-background font-body-md text-body-md text-on-surface antialiased">
 
-<!-- ===== HEADER / TOP NAVBAR ===== -->
-<header class="fixed top-0 left-0 right-0 z-40 bg-surface/80 backdrop-blur-xl shadow-[0_1px_8px_rgba(88,48,48,0.04)]">
-  <div class="h-16 max-w-7xl mx-auto px-4 md:px-margin-desktop flex items-center justify-between">
-    <!-- Brand -->
-    <div class="flex items-center gap-space-sm">
-      <a href="/" class="font-headline-sm text-headline-sm text-primary font-bold tracking-tight no-underline">Sweeter</a>
-    </div>
-    <!-- Center nav -->
-    <nav class="hidden lg:flex items-center gap-space-md">
-      <a aria-current="page" class="px-space-md py-space-xs transition-colors bg-secondary-container text-on-secondary-container font-semibold rounded-full" href="/">Timeline</a>
-      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline" href="/explore">Explore</a>
-      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline flex items-center gap-1.5" href="/drafts">
-        <span>Drafts</span>
-        <span id="header-drafts-badge" class="hidden bg-secondary-container text-on-secondary-container text-[10px] font-bold px-1.5 py-0.2 rounded-full"></span>
-      </a>
-      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline" href="/bookmarks">Bookmarks</a>
-      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline flex items-center gap-1.5" href="/notifications">
-        <span>Notifications</span>
-        <span id="header-unread-badge" class="hidden bg-primary-container text-on-primary text-[10px] font-bold px-1.5 py-0.2 rounded-full"></span>
-      </a>
-    </nav>
-    <!-- Right: User info + Sign Out -->
-    <div class="flex items-center gap-space-md">
+  <!-- ===== HEADER / TOP NAVBAR ===== -->
+  <header class="fixed top-0 left-0 right-0 z-40 bg-surface/80 backdrop-blur-xl shadow-[0_1px_8px_rgba(88,48,48,0.04)]">
+    <div class="h-16 max-w-7xl mx-auto px-4 md:px-margin-desktop flex items-center justify-between">
+      <!-- Brand -->
       <div class="flex items-center gap-space-sm">
-        <span class="font-label-md text-label-md text-on-surface hidden sm:inline-block">{{ user_info.profile_name | e }}</span>
-        <a href="/user/{{ user_info.username | e }}">
-          <img alt="Profile"
-               class="w-8 h-8 rounded-full object-cover cursor-pointer"
-               src="/static/{{ user_info.profile_pic_real | e }}"
-               onerror="this.src='/static/profile_pics/profile_placeholder.png'"/>
-        </a>
+        <a href="/"
+          class="font-headline-sm text-headline-sm text-primary font-bold tracking-tight no-underline">Sweeter</a>
       </div>
-      <form action="/sign_out" method="post" class="inline m-0">
-        <button type="submit"
-                class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full hover:bg-surface-container border-0 bg-transparent cursor-pointer">
-          Sign Out
-        </button>
-      </form>
-    </div>
-  </div>
-</header>
-
-<div class="max-w-7xl mx-auto px-4 md:px-margin-desktop">
-
-  <!-- ===== LEFT SIDEBAR (hidden on mobile, visible on tablet/desktop) ===== -->
-  <aside class="hidden md:flex fixed top-16 left-[max(1rem,calc((100vw-80rem)/2+2.5rem))] h-[calc(100vh-4rem)] w-[240px] z-30 flex-col justify-between py-space-lg pr-space-md bg-transparent">
-    <div class="flex flex-col gap-space-lg">
-      <nav class="flex flex-col gap-space-xs">
-        <a aria-current="page" class="flex items-center gap-space-md px-space-md py-space-sm rounded-full transition-all bg-secondary-container text-on-secondary-container font-semibold no-underline" href="/">
-          <span class="material-symbols-outlined text-[22px]">home</span>
-          <span class="font-label-md text-label-md">Home</span>
+      <!-- Center nav -->
+      <nav class="hidden lg:flex items-center gap-space-md">
+        <a aria-current="page"
+          class="px-space-md py-space-xs transition-colors bg-secondary-container text-on-secondary-container font-semibold rounded-full"
+          href="/">Timeline</a>
+        <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline"
+          href="/explore">Explore</a>
+        <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline flex items-center gap-1.5"
+          href="/drafts">
+          <span>Drafts</span>
+          <span id="header-drafts-badge"
+            class="hidden bg-secondary-container text-on-secondary-container text-[10px] font-bold px-1.5 py-0.2 rounded-full"></span>
         </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/explore">
-          <span class="material-symbols-outlined text-[22px]">explore</span>
-          <span class="font-label-md text-label-md">Explore</span>
+        <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline"
+          href="/bookmarks">Bookmarks</a>
+        <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline flex items-center gap-1.5"
+          href="/notifications">
+          <span>Notifications</span>
+          <span id="header-unread-badge"
+            class="hidden bg-primary-container text-on-primary text-[10px] font-bold px-1.5 py-0.2 rounded-full"></span>
         </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/communities">
-          <span class="material-symbols-outlined text-[22px]">groups</span>
-          <span class="font-label-md text-label-md">Communities</span>
-        </a>
-        <a class="flex items-center justify-between px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/messages" id="sidebar-messages-link">
-          <div class="flex items-center gap-space-md">
-            <span class="material-symbols-outlined text-[22px]">mail</span>
-            <span class="font-label-md text-label-md">Messages</span>
-          </div>
-          <span id="nav-dm-unread-badge" class="hidden bg-primary-container text-on-primary text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
-        </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/analytics">
-          <span class="material-symbols-outlined text-[22px]">analytics</span>
-          <span class="font-label-md text-label-md">Analytics</span>
-        </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/user/{{ user_info.username | e }}">
-          <span class="material-symbols-outlined text-[22px]">person</span>
-          <span class="font-label-md text-label-md">Profile</span>
-        </a>
-        <a class="flex items-center justify-between px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/drafts">
-          <div class="flex items-center gap-space-md">
-            <span class="material-symbols-outlined text-[22px]">drafts</span>
-            <span class="font-label-md text-label-md">Drafts</span>
-          </div>
-          <span id="nav-drafts-badge" class="hidden bg-secondary-container text-on-secondary-container text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
-        </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/bookmarks">
-          <span class="material-symbols-outlined text-[22px]">bookmark</span>
-          <span class="font-label-md text-label-md">Bookmarks</span>
-        </a>
-        <a class="flex items-center justify-between px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/notifications" id="sidebar-notifications-link">
-          <div class="flex items-center gap-space-md">
-            <span class="material-symbols-outlined text-[22px]">notifications</span>
-            <span class="font-label-md text-label-md">Notifications</span>
-          </div>
-          <span id="nav-unread-badge" class="hidden bg-primary-container text-on-primary text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
-        </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/settings">
-          <span class="material-symbols-outlined text-[22px]">settings</span>
-          <span class="font-label-md text-label-md">Pengaturan</span>
-        </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/blocked">
-          <span class="material-symbols-outlined text-[22px]">block</span>
-          <span class="font-label-md text-label-md">Blocked</span>
-        </a>
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/muted">
-          <span class="material-symbols-outlined text-[22px]">volume_off</span>
-          <span class="font-label-md text-label-md">Muted</span>
-        </a>
-        {% if is_admin %}
-        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-error-container hover:text-error transition-all no-underline font-semibold" href="/admin/reports">
-          <span class="material-symbols-outlined text-[22px]">admin_panel_settings</span>
-          <span class="font-label-md text-label-md">Moderation</span>
-        </a>
-        {% endif %}
       </nav>
-      <!-- Create Post button — scrolls/focuses composer textarea -->
-      <button id="open-create-post-btn"
-              class="w-full flex items-center justify-center gap-space-xs py-space-sm px-space-lg bg-primary-container text-on-primary rounded-full font-label-md text-label-md hover:bg-primary transition-all shadow-[0_4px_16px_-2px_rgba(88,48,48,0.2)] border-0 cursor-pointer">
-        <span class="material-symbols-outlined text-[20px]">edit_note</span>
-        <span>Create Post</span>
-      </button>
-    </div>
-    <!-- Bottom user identity card -->
-    <a href="/user/{{ user_info.username | e }}"
-       class="flex items-center justify-between p-space-sm rounded-xl bg-surface-container-low hover:bg-surface-container transition-colors cursor-pointer no-underline">
-      <div class="flex items-center gap-space-sm min-w-0">
-        <img alt="Profile"
-             class="w-10 h-10 rounded-full object-cover flex-shrink-0"
-             src="/static/{{ user_info.profile_pic_real | e }}"
-             onerror="this.src='/static/profile_pics/profile_placeholder.png'"/>
-        <div class="flex flex-col min-w-0">
-          <span class="font-label-md text-label-md text-on-surface truncate">{{ user_info.profile_name | e }}</span>
-          <span class="font-caption text-caption text-on-surface-variant truncate">@{{ user_info.username | e }}</span>
+      <!-- Right: User info + Sign Out -->
+      <div class="flex items-center gap-space-md">
+        <div class="flex items-center gap-space-sm">
+          <span class="font-label-md text-label-md text-on-surface hidden sm:inline-block">{{ user_info.profile_name | e
+            }}</span>
+          <a href="/user/{{ user_info.username | e }}">
+            <img alt="Profile" class="w-8 h-8 rounded-full object-cover cursor-pointer"
+              src="/static/{{ user_info.profile_pic_real | e }}"
+              onerror="this.src='/static/profile_pics/profile_placeholder.png'" />
+          </a>
         </div>
+        <form action="/sign_out" method="post" class="inline m-0">
+          <button type="submit"
+            class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full hover:bg-surface-container border-0 bg-transparent cursor-pointer">
+            Sign Out
+          </button>
+        </form>
       </div>
-      <span class="material-symbols-outlined text-on-surface-variant text-[20px]">more_horiz</span>
-    </a>
-  </aside>
+    </div>
+  </header>
 
-  <!-- ===== MAIN CONTENT COLUMN ===== -->
-  <div class="pl-0 md:pl-[264px] pr-0 xl:pr-[344px] min-h-screen">
-    <main class="relative pt-16 bg-transparent max-w-[620px] mx-auto min-h-screen py-space-lg">
-      <div class="flex flex-col w-full">
+  <div class="max-w-7xl mx-auto px-4 md:px-margin-desktop">
 
-        <!-- Sticky Feed Header -->
-        <section class="sticky top-16 z-20 backdrop-blur-md bg-surface/90 px-space-md py-space-sm mb-space-md border-b border-surface-container/60">
-          <div class="flex items-center justify-between">
-            <div class="flex items-center gap-space-lg" id="feed-tabs">
-              <button id="tab-following"
-                      class="feed-tab relative pb-space-xs font-label-md text-label-md text-primary font-bold cursor-pointer border-0 bg-transparent transition-colors"
-                      data-tab="following"
-                      onclick="switch_feed_tab('following')">
-                <span>Following</span>
-                <span class="tab-indicator absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
+    <!-- ===== LEFT SIDEBAR (hidden on mobile, visible on tablet/desktop) ===== -->
+    <aside
+      class="hidden md:flex fixed top-16 left-[max(1rem,calc((100vw-80rem)/2+2.5rem))] h-[calc(100vh-4rem)] w-[240px] z-30 flex-col justify-between py-space-lg pr-space-md bg-transparent">
+      <div class="flex flex-col gap-space-lg">
+        <nav class="flex flex-col gap-space-xs">
+          <a aria-current="page"
+            class="flex items-center gap-space-md px-space-md py-space-sm rounded-full transition-all bg-secondary-container text-on-secondary-container font-semibold no-underline"
+            href="/">
+            <span class="material-symbols-outlined text-[22px]">home</span>
+            <span class="font-label-md text-label-md">Home</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/explore">
+            <span class="material-symbols-outlined text-[22px]">explore</span>
+            <span class="font-label-md text-label-md">Explore</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/communities">
+            <span class="material-symbols-outlined text-[22px]">groups</span>
+            <span class="font-label-md text-label-md">Communities</span>
+          </a>
+          <a class="flex items-center justify-between px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/messages" id="sidebar-messages-link">
+            <div class="flex items-center gap-space-md">
+              <span class="material-symbols-outlined text-[22px]">mail</span>
+              <span class="font-label-md text-label-md">Messages</span>
+            </div>
+            <span id="nav-dm-unread-badge"
+              class="hidden bg-primary-container text-on-primary text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/analytics">
+            <span class="material-symbols-outlined text-[22px]">analytics</span>
+            <span class="font-label-md text-label-md">Analytics</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/user/{{ user_info.username | e }}">
+            <span class="material-symbols-outlined text-[22px]">person</span>
+            <span class="font-label-md text-label-md">Profile</span>
+          </a>
+          <a class="flex items-center justify-between px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/drafts">
+            <div class="flex items-center gap-space-md">
+              <span class="material-symbols-outlined text-[22px]">drafts</span>
+              <span class="font-label-md text-label-md">Drafts</span>
+            </div>
+            <span id="nav-drafts-badge"
+              class="hidden bg-secondary-container text-on-secondary-container text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/bookmarks">
+            <span class="material-symbols-outlined text-[22px]">bookmark</span>
+            <span class="font-label-md text-label-md">Bookmarks</span>
+          </a>
+          <a class="flex items-center justify-between px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/notifications" id="sidebar-notifications-link">
+            <div class="flex items-center gap-space-md">
+              <span class="material-symbols-outlined text-[22px]">notifications</span>
+              <span class="font-label-md text-label-md">Notifications</span>
+            </div>
+            <span id="nav-unread-badge"
+              class="hidden bg-primary-container text-on-primary text-caption font-bold px-2 py-0.5 rounded-full text-[11px] leading-tight"></span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/settings">
+            <span class="material-symbols-outlined text-[22px]">settings</span>
+            <span class="font-label-md text-label-md">Pengaturan</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/blocked">
+            <span class="material-symbols-outlined text-[22px]">block</span>
+            <span class="font-label-md text-label-md">Blocked</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/muted">
+            <span class="material-symbols-outlined text-[22px]">volume_off</span>
+            <span class="font-label-md text-label-md">Muted</span>
+          </a>
+          {% if is_admin %}
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-error-container hover:text-error transition-all no-underline font-semibold"
+            href="/admin/reports">
+            <span class="material-symbols-outlined text-[22px]">admin_panel_settings</span>
+            <span class="font-label-md text-label-md">Moderation</span>
+          </a>
+          {% endif %}
+        </nav>
+        <!-- Create Post button — scrolls/focuses composer textarea -->
+        <button id="open-create-post-btn"
+          class="w-full flex items-center justify-center gap-space-xs py-space-sm px-space-lg bg-primary-container text-on-primary rounded-full font-label-md text-label-md hover:bg-primary transition-all shadow-[0_4px_16px_-2px_rgba(88,48,48,0.2)] border-0 cursor-pointer">
+          <span class="material-symbols-outlined text-[20px]">edit_note</span>
+          <span>Create Post</span>
+        </button>
+      </div>
+      <!-- Bottom user identity card -->
+      <a href="/user/{{ user_info.username | e }}"
+        class="flex items-center justify-between p-space-sm rounded-xl bg-surface-container-low hover:bg-surface-container transition-colors cursor-pointer no-underline">
+        <div class="flex items-center gap-space-sm min-w-0">
+          <img alt="Profile" class="w-10 h-10 rounded-full object-cover flex-shrink-0"
+            src="/static/{{ user_info.profile_pic_real | e }}"
+            onerror="this.src='/static/profile_pics/profile_placeholder.png'" />
+          <div class="flex flex-col min-w-0">
+            <span class="font-label-md text-label-md text-on-surface truncate">{{ user_info.profile_name | e }}</span>
+            <span class="font-caption text-caption text-on-surface-variant truncate">@{{ user_info.username | e
+              }}</span>
+          </div>
+        </div>
+        <span class="material-symbols-outlined text-on-surface-variant text-[20px]">more_horiz</span>
+      </a>
+    </aside>
+
+    <!-- ===== MAIN CONTENT COLUMN ===== -->
+    <div class="pl-0 md:pl-[264px] pr-0 xl:pr-[344px] min-h-screen">
+      <main class="relative pt-16 bg-transparent max-w-[620px] mx-auto min-h-screen py-space-lg">
+        <div class="flex flex-col w-full">
+
+          <!-- Sticky Feed Header -->
+          <section
+            class="sticky top-16 z-20 backdrop-blur-md bg-surface/90 px-space-md py-space-sm mb-space-md border-b border-surface-container/60">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-space-lg" id="feed-tabs">
+                <button id="tab-following"
+                  class="feed-tab relative pb-space-xs font-label-md text-label-md text-primary font-bold cursor-pointer border-0 bg-transparent transition-colors"
+                  data-tab="following" onclick="switch_feed_tab('following')">
+                  <span>Following</span>
+                  <span
+                    class="tab-indicator absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
+                </button>
+                <button id="tab-explore"
+                  class="feed-tab relative pb-space-xs font-label-md text-label-md text-on-surface-variant hover:text-on-surface cursor-pointer border-0 bg-transparent transition-colors"
+                  data-tab="explore" onclick="switch_feed_tab('explore')">
+                  <span>Explore</span>
+                  <span
+                    class="tab-indicator hidden absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- ===== POST COMPOSER CARD ===== -->
+          <section id="post-composer" class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm mb-space-md"
+            data-username="{{ user_info.username | e }}">
+            <!-- Editing Draft Banner (shown when resuming an existing draft) -->
+            <div id="editing-draft-banner"
+              class="hidden mb-space-sm px-space-sm py-1.5 rounded-lg bg-secondary-container/70 text-on-secondary-container font-label-sm text-label-sm flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <span class="material-symbols-outlined text-[16px] text-primary">drafts</span>
+                <span>Sedang mengedit draft tersimpan</span>
+              </div>
+              <button type="button" id="cancel-draft-edit-btn" onclick="reset_composer_draft_mode()"
+                class="font-caption text-caption text-primary font-semibold hover:underline border-0 bg-transparent cursor-pointer p-0">
+                Buat Post Baru
               </button>
-              <button id="tab-explore"
-                      class="feed-tab relative pb-space-xs font-label-md text-label-md text-on-surface-variant hover:text-on-surface cursor-pointer border-0 bg-transparent transition-colors"
-                      data-tab="explore"
-                      onclick="switch_feed_tab('explore')">
-                <span>Explore</span>
-                <span class="tab-indicator hidden absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
-              </button>
+            </div>
+
+            <div class="flex items-start gap-space-sm">
+              <img alt="Your avatar" class="w-10 h-10 rounded-full object-cover shrink-0"
+                src="/static/{{ user_info.profile_pic_real | e }}"
+                onerror="this.src='/static/profile_pics/profile_placeholder.png'" />
+              <div class="flex-1 min-w-0">
+                <textarea id="post-textarea"
+                  class="w-full bg-surface-container-low rounded-lg p-space-sm font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container resize-none transition-all"
+                  placeholder="What's on your mind?" maxlength="5000" rows="3"></textarea>
+
+                <!-- Error Banner (Client & Server Validation Feedback) -->
+                <div id="post-composer-error"
+                  class="hidden mt-space-xs px-space-sm py-1.5 rounded-lg bg-error-container text-on-error-container font-label-sm text-label-sm flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="material-symbols-outlined text-[16px] shrink-0">error</span>
+                    <span id="post-composer-error-text" class="truncate"></span>
+                  </div>
+                  <button type="button" onclick="$('#post-composer-error').addClass('hidden')"
+                    class="border-0 bg-transparent text-on-error-container cursor-pointer p-0.5 leading-none"
+                    aria-label="Tutup pesan error">
+                    <span class="material-symbols-outlined text-[16px]">close</span>
+                  </button>
+                </div>
+
+                <!-- Image Preview Grid -->
+                <div id="post-image-preview-container"
+                  class="hidden mt-space-sm p-space-sm rounded-xl bg-surface-container-low/70 border border-outline-variant/40">
+                  <div class="flex items-center justify-between mb-space-xs">
+                    <span id="post-image-count-label" class="font-label-sm text-label-sm text-primary font-semibold">0 /
+                      4 gambar dipilih</span>
+                    <button type="button" id="post-clear-images-btn" onclick="clear_composer_images()"
+                      class="font-caption text-caption text-error hover:underline border-0 bg-transparent cursor-pointer p-0">
+                      Hapus semua
+                    </button>
+                  </div>
+                  <div id="post-image-preview-grid" class="composer-preview-grid"></div>
+                </div>
+
+                <!-- Poll Builder Panel (Hidden by default) -->
+                <div id="post-poll-builder"
+                  class="hidden mt-space-sm p-space-md rounded-xl bg-surface-container-low/80 border border-outline-variant/50">
+                  <div class="flex items-center justify-between mb-space-sm">
+                    <div class="flex items-center gap-1.5 text-primary font-label-md text-label-md font-semibold">
+                      <span class="material-symbols-outlined text-[18px]">poll</span>
+                      <span>Buat Polling</span>
+                    </div>
+                    <button type="button" onclick="toggle_composer_poll_mode(false)"
+                      class="font-caption text-caption text-error hover:underline border-0 bg-transparent cursor-pointer p-0">
+                      Hapus Polling
+                    </button>
+                  </div>
+
+                  <div id="poll-options-inputs" class="flex flex-col gap-2 mb-space-sm"></div>
+
+                  <div class="flex items-center justify-between gap-2 flex-wrap pt-1">
+                    <button type="button" id="poll-add-option-btn" onclick="add_poll_option_input()"
+                      class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border border-outline-variant/50 cursor-pointer">
+                      <span class="material-symbols-outlined text-[16px]">add</span>
+                      <span>Tambah Pilihan (Maks. 6)</span>
+                    </button>
+                    <div class="flex items-center gap-2">
+                      <label for="poll-duration-select"
+                        class="font-caption text-caption text-on-surface-variant">Durasi:</label>
+                      <select id="poll-duration-select"
+                        class="px-2.5 py-1 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container">
+                        <option value="1h">1 Jam</option>
+                        <option value="6h">6 Jam</option>
+                        <option value="12h">12 Jam</option>
+                        <option value="24h" selected>24 Jam</option>
+                        <option value="3d">3 Hari</option>
+                        <option value="7d">7 Hari</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Hidden File Input -->
+                <input id="post-image-input" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                  multiple class="hidden" />
+
+                <div class="flex items-center justify-between mt-space-sm pt-space-xs gap-2 flex-wrap">
+                  <div class="flex items-center gap-space-xs text-on-surface-variant flex-wrap">
+                    <button type="button" id="post-image-btn" onclick="$('#post-image-input').click()"
+                      class="flex items-center gap-1.5 px-space-sm py-1.5 hover:bg-surface-container hover:text-primary transition-colors rounded-full border-0 bg-transparent cursor-pointer text-on-surface-variant"
+                      title="Unggah Gambar (JPG, PNG, WebP · Maks. 4 gambar, 5 MB/gambar)">
+                      <span class="material-symbols-outlined text-[20px]">image</span>
+                      <span class="font-label-sm text-label-sm">Foto</span>
+                    </button>
+                    <button type="button" id="post-poll-toggle-btn" onclick="toggle_composer_poll_mode()"
+                      class="flex items-center gap-1.5 px-space-sm py-1.5 hover:bg-surface-container hover:text-primary transition-colors rounded-full border-0 bg-transparent cursor-pointer text-on-surface-variant"
+                      title="Buat Polling (2-6 pilihan)">
+                      <span class="material-symbols-outlined text-[20px]">poll</span>
+                      <span class="font-label-sm text-label-sm">Polling</span>
+                    </button>
+                    <select id="post-community-select" aria-label="Pilih target audiens"
+                      class="px-2.5 py-1 rounded-full bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm border border-outline-variant/40 focus:outline-none focus:ring-1 focus:ring-primary-container max-w-[175px]">
+                      <option value="">Publik (Semua)</option>
+                    </select>
+                    <span id="draft-autosave-status"
+                      class="font-caption text-caption text-on-surface-variant flex items-center gap-1 ml-1"
+                      aria-live="polite"></span>
+                  </div>
+                  <div class="flex items-center gap-space-xs">
+                    <button id="post-save-draft-btn" type="button" onclick="save_draft_manual()"
+                      class="px-space-md py-space-xs bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm rounded-full transition-all border border-outline-variant/50 cursor-pointer flex items-center gap-1">
+                      <span class="material-symbols-outlined text-[16px]">save</span>
+                      <span>Simpan Draft</span>
+                    </button>
+                    <button id="post-submit-btn" type="button"
+                      class="px-space-md py-space-xs bg-primary-container text-on-primary font-label-md text-label-md rounded-full hover:bg-primary shadow-sm active:scale-95 transition-all border-0 cursor-pointer flex items-center gap-1.5">
+                      <span>Post</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ===== DYNAMIC FEED STREAM ===== -->
+          <!-- Posts rendered here by get_posts() in myjs.js -->
+          <div id="post-box" class="flex flex-col gap-space-md">
+            <div class="text-center text-on-surface-variant py-8 font-body-sm">
+              <i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat postingan…
             </div>
           </div>
-        </section>
 
-        <!-- ===== POST COMPOSER CARD ===== -->
-        <section id="post-composer" class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm mb-space-md" data-username="{{ user_info.username | e }}">
-          <!-- Editing Draft Banner (shown when resuming an existing draft) -->
-          <div id="editing-draft-banner" class="hidden mb-space-sm px-space-sm py-1.5 rounded-lg bg-secondary-container/70 text-on-secondary-container font-label-sm text-label-sm flex items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5">
-              <span class="material-symbols-outlined text-[16px] text-primary">drafts</span>
-              <span>Sedang mengedit draft tersimpan</span>
-            </div>
-            <button type="button" id="cancel-draft-edit-btn" onclick="reset_composer_draft_mode()" class="font-caption text-caption text-primary font-semibold hover:underline border-0 bg-transparent cursor-pointer p-0">
-              Buat Post Baru
+          <!-- Feed loading spinner for pagination -->
+          <div id="feed-loading" class="hidden text-center py-6 text-on-surface-variant font-body-sm">
+            <i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat postingan berikutnya...
+          </div>
+
+          <!-- Load More Container -->
+          <div id="load-more-container" class="hidden text-center py-6">
+            <button id="load-more-btn" onclick="load_more_posts()"
+              class="px-6 py-2.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-md text-label-md transition-all duration-150 shadow-sm border border-outline-variant cursor-pointer">
+              Load More
             </button>
           </div>
 
-          <div class="flex items-start gap-space-sm">
-            <img alt="Your avatar"
-                 class="w-10 h-10 rounded-full object-cover shrink-0"
-                 src="/static/{{ user_info.profile_pic_real | e }}"
-                 onerror="this.src='/static/profile_pics/profile_placeholder.png'"/>
-            <div class="flex-1 min-w-0">
-              <textarea id="post-textarea"
-                        class="w-full bg-surface-container-low rounded-lg p-space-sm font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container resize-none transition-all"
-                        placeholder="What's on your mind?"
-                        maxlength="5000"
-                        rows="3"></textarea>
+        </div>
+      </main>
+    </div>
 
-              <!-- Error Banner (Client & Server Validation Feedback) -->
-              <div id="post-composer-error" class="hidden mt-space-xs px-space-sm py-1.5 rounded-lg bg-error-container text-on-error-container font-label-sm text-label-sm flex items-center justify-between gap-2">
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <span class="material-symbols-outlined text-[16px] shrink-0">error</span>
-                  <span id="post-composer-error-text" class="truncate"></span>
-                </div>
-                <button type="button" onclick="$('#post-composer-error').addClass('hidden')" class="border-0 bg-transparent text-on-error-container cursor-pointer p-0.5 leading-none" aria-label="Tutup pesan error">
-                  <span class="material-symbols-outlined text-[16px]">close</span>
-                </button>
-              </div>
-
-              <!-- Image Preview Grid -->
-              <div id="post-image-preview-container" class="hidden mt-space-sm p-space-sm rounded-xl bg-surface-container-low/70 border border-outline-variant/40">
-                <div class="flex items-center justify-between mb-space-xs">
-                  <span id="post-image-count-label" class="font-label-sm text-label-sm text-primary font-semibold">0 / 4 gambar dipilih</span>
-                  <button type="button" id="post-clear-images-btn" onclick="clear_composer_images()" class="font-caption text-caption text-error hover:underline border-0 bg-transparent cursor-pointer p-0">
-                    Hapus semua
-                  </button>
-                </div>
-                <div id="post-image-preview-grid" class="composer-preview-grid"></div>
-              </div>
-
-              <!-- Poll Builder Panel (Hidden by default) -->
-              <div id="post-poll-builder" class="hidden mt-space-sm p-space-md rounded-xl bg-surface-container-low/80 border border-outline-variant/50">
-                <div class="flex items-center justify-between mb-space-sm">
-                  <div class="flex items-center gap-1.5 text-primary font-label-md text-label-md font-semibold">
-                    <span class="material-symbols-outlined text-[18px]">poll</span>
-                    <span>Buat Polling</span>
-                  </div>
-                  <button type="button" onclick="toggle_composer_poll_mode(false)" class="font-caption text-caption text-error hover:underline border-0 bg-transparent cursor-pointer p-0">
-                    Hapus Polling
-                  </button>
-                </div>
-
-                <div id="poll-options-inputs" class="flex flex-col gap-2 mb-space-sm"></div>
-
-                <div class="flex items-center justify-between gap-2 flex-wrap pt-1">
-                  <button type="button" id="poll-add-option-btn" onclick="add_poll_option_input()" class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border border-outline-variant/50 cursor-pointer">
-                    <span class="material-symbols-outlined text-[16px]">add</span>
-                    <span>Tambah Pilihan (Maks. 6)</span>
-                  </button>
-                  <div class="flex items-center gap-2">
-                    <label for="poll-duration-select" class="font-caption text-caption text-on-surface-variant">Durasi:</label>
-                    <select id="poll-duration-select" class="px-2.5 py-1 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container">
-                      <option value="1h">1 Jam</option>
-                      <option value="6h">6 Jam</option>
-                      <option value="12h">12 Jam</option>
-                      <option value="24h" selected>24 Jam</option>
-                      <option value="3d">3 Hari</option>
-                      <option value="7d">7 Hari</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Hidden File Input -->
-              <input id="post-image-input"
-                     type="file"
-                     accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
-                     multiple
-                     class="hidden" />
-
-              <div class="flex items-center justify-between mt-space-sm pt-space-xs gap-2 flex-wrap">
-                <div class="flex items-center gap-space-xs text-on-surface-variant flex-wrap">
-                  <button type="button"
-                          id="post-image-btn"
-                          onclick="$('#post-image-input').click()"
-                          class="flex items-center gap-1.5 px-space-sm py-1.5 hover:bg-surface-container hover:text-primary transition-colors rounded-full border-0 bg-transparent cursor-pointer text-on-surface-variant"
-                          title="Unggah Gambar (JPG, PNG, WebP · Maks. 4 gambar, 5 MB/gambar)">
-                    <span class="material-symbols-outlined text-[20px]">image</span>
-                    <span class="font-label-sm text-label-sm">Foto</span>
-                  </button>
-                  <button type="button"
-                          id="post-poll-toggle-btn"
-                          onclick="toggle_composer_poll_mode()"
-                          class="flex items-center gap-1.5 px-space-sm py-1.5 hover:bg-surface-container hover:text-primary transition-colors rounded-full border-0 bg-transparent cursor-pointer text-on-surface-variant"
-                          title="Buat Polling (2-6 pilihan)">
-                    <span class="material-symbols-outlined text-[20px]">poll</span>
-                    <span class="font-label-sm text-label-sm">Polling</span>
-                  </button>
-                  <select id="post-community-select"
-                          aria-label="Pilih target audiens"
-                          class="px-2.5 py-1 rounded-full bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm border border-outline-variant/40 focus:outline-none focus:ring-1 focus:ring-primary-container max-w-[175px]">
-                    <option value="">Publik (Semua)</option>
-                  </select>
-                  <span id="draft-autosave-status" class="font-caption text-caption text-on-surface-variant flex items-center gap-1 ml-1" aria-live="polite"></span>
-                </div>
-                <div class="flex items-center gap-space-xs">
-                  <button id="post-save-draft-btn"
-                          type="button"
-                          onclick="save_draft_manual()"
-                          class="px-space-md py-space-xs bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm rounded-full transition-all border border-outline-variant/50 cursor-pointer flex items-center gap-1">
-                    <span class="material-symbols-outlined text-[16px]">save</span>
-                    <span>Simpan Draft</span>
-                  </button>
-                  <button id="post-submit-btn"
-                          type="button"
-                          class="px-space-md py-space-xs bg-primary-container text-on-primary font-label-md text-label-md rounded-full hover:bg-primary shadow-sm active:scale-95 transition-all border-0 cursor-pointer flex items-center gap-1.5">
-                    <span>Post</span>
-                  </button>
-                </div>
-              </div>
+    <!-- ===== RIGHT SIDEBAR ===== -->
+    <aside
+      class="hidden xl:flex flex-col fixed top-16 right-[max(1rem,calc((100vw-80rem)/2+2.5rem))] h-[calc(100vh-4rem)] w-[320px] z-30 py-space-lg pl-space-md overflow-y-auto">
+      <div class="flex flex-col gap-space-lg">
+        <!-- Search bar -->
+        <div class="relative flex items-center">
+          <span
+            class="material-symbols-outlined absolute left-space-md text-on-surface-variant text-[20px]">search</span>
+          <input
+            class="w-full pl-10 pr-space-md py-space-sm bg-surface-container-low rounded-full font-body-sm text-body-sm text-on-surface placeholder:text-on-surface-variant outline-none focus:bg-surface-container-lowest transition-colors"
+            placeholder="Search Sweeter" type="text"
+            onkeydown="if(event.key==='Enter'&&this.value.trim()){window.location.href='/explore?q='+encodeURIComponent(this.value.trim());}" />
+        </div>
+        <!-- Trending (placeholder) -->
+        <div class="p-space-lg bg-surface-container-lowest rounded-xl shadow-[0_4px_16px_-2px_rgba(88,48,48,0.03)]">
+          <h3 class="font-headline-sm text-headline-sm text-on-surface mb-space-md">What's happening</h3>
+          <!-- TODO: Real trending data not yet implemented -->
+          <div class="flex flex-col gap-space-md">
+            <div class="cursor-pointer">
+              <span class="font-caption text-caption text-on-surface-variant">Technology · Trending</span>
+              <p class="font-label-md text-label-md text-on-surface">#WarmMinimalism</p>
+              <span class="font-caption text-caption text-on-surface-variant">24.8K posts</span>
+            </div>
+            <div class="cursor-pointer">
+              <span class="font-caption text-caption text-on-surface-variant">Design · Trending</span>
+              <p class="font-label-md text-label-md text-on-surface">Editorial Layouts</p>
+              <span class="font-caption text-caption text-on-surface-variant">12.3K posts</span>
+            </div>
+            <div class="cursor-pointer">
+              <span class="font-caption text-caption text-on-surface-variant">Literature · Trending</span>
+              <p class="font-label-md text-label-md text-on-surface">Quiet Web</p>
+              <span class="font-caption text-caption text-on-surface-variant">8,941 posts</span>
             </div>
           </div>
-        </section>
-
-        <!-- ===== DYNAMIC FEED STREAM ===== -->
-        <!-- Posts rendered here by get_posts() in myjs.js -->
-        <div id="post-box" class="flex flex-col gap-space-md">
-          <div class="text-center text-on-surface-variant py-8 font-body-sm">
-            <i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat postingan…
-          </div>
         </div>
-
-        <!-- Feed loading spinner for pagination -->
-        <div id="feed-loading" class="hidden text-center py-6 text-on-surface-variant font-body-sm">
-          <i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat postingan berikutnya...
-        </div>
-
-        <!-- Load More Container -->
-        <div id="load-more-container" class="hidden text-center py-6">
-          <button id="load-more-btn"
-                  onclick="load_more_posts()"
-                  class="px-6 py-2.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-md text-label-md transition-all duration-150 shadow-sm border border-outline-variant cursor-pointer">
-            Load More
-          </button>
-        </div>
-
+        <footer
+          class="px-space-sm font-caption text-caption text-on-surface-variant flex flex-wrap gap-x-space-md gap-y-space-xs leading-relaxed">
+          <span>© 2025 Sweeter</span>
+        </footer>
       </div>
-    </main>
-  </div>
+    </aside>
 
-  <!-- ===== RIGHT SIDEBAR ===== -->
-  <aside class="hidden xl:flex flex-col fixed top-16 right-[max(1rem,calc((100vw-80rem)/2+2.5rem))] h-[calc(100vh-4rem)] w-[320px] z-30 py-space-lg pl-space-md overflow-y-auto">
-    <div class="flex flex-col gap-space-lg">
-      <!-- Search bar -->
-      <div class="relative flex items-center">
-        <span class="material-symbols-outlined absolute left-space-md text-on-surface-variant text-[20px]">search</span>
-        <input class="w-full pl-10 pr-space-md py-space-sm bg-surface-container-low rounded-full font-body-sm text-body-sm text-on-surface placeholder:text-on-surface-variant outline-none focus:bg-surface-container-lowest transition-colors"
-               placeholder="Search Sweeter" type="text"
-               onkeydown="if(event.key==='Enter'&&this.value.trim()){window.location.href='/explore?q='+encodeURIComponent(this.value.trim());}"/>
-      </div>
-      <!-- Trending (placeholder) -->
-      <div class="p-space-lg bg-surface-container-lowest rounded-xl shadow-[0_4px_16px_-2px_rgba(88,48,48,0.03)]">
-        <h3 class="font-headline-sm text-headline-sm text-on-surface mb-space-md">What's happening</h3>
-        <!-- TODO: Real trending data not yet implemented -->
-        <div class="flex flex-col gap-space-md">
-          <div class="cursor-pointer">
-            <span class="font-caption text-caption text-on-surface-variant">Technology · Trending</span>
-            <p class="font-label-md text-label-md text-on-surface">#WarmMinimalism</p>
-            <span class="font-caption text-caption text-on-surface-variant">24.8K posts</span>
-          </div>
-          <div class="cursor-pointer">
-            <span class="font-caption text-caption text-on-surface-variant">Design · Trending</span>
-            <p class="font-label-md text-label-md text-on-surface">Editorial Layouts</p>
-            <span class="font-caption text-caption text-on-surface-variant">12.3K posts</span>
-          </div>
-          <div class="cursor-pointer">
-            <span class="font-caption text-caption text-on-surface-variant">Literature · Trending</span>
-            <p class="font-label-md text-label-md text-on-surface">Quiet Web</p>
-            <span class="font-caption text-caption text-on-surface-variant">8,941 posts</span>
-          </div>
-        </div>
-      </div>
-      <footer class="px-space-sm font-caption text-caption text-on-surface-variant flex flex-wrap gap-x-space-md gap-y-space-xs leading-relaxed">
-        <span>© 2025 Sweeter</span>
-      </footer>
-    </div>
-  </aside>
+  </div><!-- /.max-w-7xl -->
 
-</div><!-- /.max-w-7xl -->
+  <!-- ===== SWEETER DYNAMIC JS ===== -->
+  <script src="{{ url_for('static', filename='myjs.js') }}"></script>
 
-<!-- ===== SWEETER DYNAMIC JS ===== -->
-<script src="{{ url_for('static', filename='myjs.js') }}"></script>
+  <script>
+    $(document).ready(function () {
 
-<script>
-  $(document).ready(function () {
+      // Load personalized timeline posts on initial load
+      get_posts('', 'following', '', false);
 
-    // Load personalized timeline posts on initial load
-    get_posts('', 'following', '', false);
-
-    // Initialize rich media composer (image preview & upload)
-    init_rich_post_composer();
-    if (typeof load_composer_communities === 'function') {
-      load_composer_communities();
-    }
-
-    // Allow pressing Enter (without Shift) in textarea to submit (disabled in poll mode so user can fill options)
-    $('#post-textarea').on('keydown', function (e) {
-      if (e.key === 'Enter' && !e.shiftKey && !window.composerPollMode) {
-        e.preventDefault();
-        $('#post-submit-btn').trigger('click');
+      // Initialize rich media composer (image preview & upload)
+      init_rich_post_composer();
+      if (typeof load_composer_communities === 'function') {
+        load_composer_communities();
       }
-    });
 
-    // "Create Post" sidebar button — scroll & focus composer
-    $('#open-create-post-btn').on('click', function () {
-      $('#post-textarea').focus();
-      $('html, body').animate({ scrollTop: $('#post-composer').offset().top - 80 }, 300);
-    });
-
-    // Infinite scroll handler
-    $(window).on('scroll', function () {
-      if ($(window).scrollTop() + $(window).height() >= $(document).height() - 250) {
-        if (window.feedHasMore && !window.feedLoading && window.feedNextCursor) {
-          load_more_posts();
+      // Allow pressing Enter (without Shift) in textarea to submit (disabled in poll mode so user can fill options)
+      $('#post-textarea').on('keydown', function (e) {
+        if (e.key === 'Enter' && !e.shiftKey && !window.composerPollMode) {
+          e.preventDefault();
+          $('#post-submit-btn').trigger('click');
         }
-      }
+      });
+
+      // "Create Post" sidebar button — scroll & focus composer
+      $('#open-create-post-btn').on('click', function () {
+        $('#post-textarea').focus();
+        $('html, body').animate({ scrollTop: $('#post-composer').offset().top - 80 }, 300);
+      });
+
+      // Infinite scroll handler
+      $(window).on('scroll', function () {
+        if ($(window).scrollTop() + $(window).height() >= $(document).height() - 250) {
+          if (window.feedHasMore && !window.feedLoading && window.feedNextCursor) {
+            load_more_posts();
+          }
+        }
+      });
+
     });
+  </script>
 
-  });
-</script>
+  <!-- Quote Post Modal -->
+  <div id="quote-modal"
+    class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+    <div
+      class="bg-surface-container-lowest rounded-2xl w-full max-w-lg shadow-xl border border-outline-variant/30 overflow-hidden flex flex-col max-h-[90vh]">
+      <div class="flex items-center justify-between px-5 py-3.5 border-b border-surface-container-high">
+        <h3 class="font-headline-sm text-[17px] font-bold text-on-surface m-0">Kutip Postingan</h3>
+        <button type="button" onclick="close_quote_modal()"
+          class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer">
+          <span class="material-symbols-outlined text-[20px]">close</span>
+        </button>
+      </div>
+      <div class="p-5 overflow-y-auto flex-1">
+        <input type="hidden" id="quote-target-id" value="" />
+        <textarea id="quote-textarea"
+          class="w-full bg-surface-container-low rounded-xl p-3 font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container resize-none transition-all"
+          rows="3" maxlength="5000" placeholder="Tambahkan komentar Anda..."></textarea>
 
-<!-- Quote Post Modal -->
-<div id="quote-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-  <div class="bg-surface-container-lowest rounded-2xl w-full max-w-lg shadow-xl border border-outline-variant/30 overflow-hidden flex flex-col max-h-[90vh]">
-    <div class="flex items-center justify-between px-5 py-3.5 border-b border-surface-container-high">
-      <h3 class="font-headline-sm text-[17px] font-bold text-on-surface m-0">Kutip Postingan</h3>
-      <button type="button" onclick="close_quote_modal()" class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer">
-        <span class="material-symbols-outlined text-[20px]">close</span>
-      </button>
-    </div>
-    <div class="p-5 overflow-y-auto flex-1">
-      <input type="hidden" id="quote-target-id" value="" />
-      <textarea id="quote-textarea"
-                class="w-full bg-surface-container-low rounded-xl p-3 font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container resize-none transition-all"
-                rows="3"
-                maxlength="5000"
-                placeholder="Tambahkan komentar Anda..."></textarea>
-      
-      <div id="quote-preview-card" class="mt-3 p-3.5 rounded-xl border border-outline-variant/50 bg-surface-container-low/60">
-        <div class="flex items-center gap-2 mb-1.5">
-          <img id="quote-preview-avatar" class="w-6 h-6 rounded-full object-cover shrink-0" src="/static/profile_pics/profile_placeholder.png" alt=""/>
-          <span id="quote-preview-name" class="font-label-sm font-semibold text-on-surface"></span>
-          <span id="quote-preview-username" class="font-caption text-on-surface-variant"></span>
+        <div id="quote-preview-card"
+          class="mt-3 p-3.5 rounded-xl border border-outline-variant/50 bg-surface-container-low/60">
+          <div class="flex items-center gap-2 mb-1.5">
+            <img id="quote-preview-avatar" class="w-6 h-6 rounded-full object-cover shrink-0"
+              src="/static/profile_pics/profile_placeholder.png" alt="" />
+            <span id="quote-preview-name" class="font-label-sm font-semibold text-on-surface"></span>
+            <span id="quote-preview-username" class="font-caption text-on-surface-variant"></span>
+          </div>
+          <p id="quote-preview-comment"
+            class="font-body-sm text-on-surface whitespace-pre-wrap leading-relaxed line-clamp-3 m-0"></p>
         </div>
-        <p id="quote-preview-comment" class="font-body-sm text-on-surface whitespace-pre-wrap leading-relaxed line-clamp-3 m-0"></p>
+      </div>
+      <div
+        class="flex items-center justify-end gap-2 px-5 py-3 border-t border-surface-container-high bg-surface-container-low/30">
+        <button type="button" onclick="close_quote_modal()"
+          class="px-4 py-1.5 rounded-full font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer">
+          Batal
+        </button>
+        <button type="button" id="btn-submit-quote" onclick="submit_quote_post()"
+          class="px-5 py-1.5 rounded-full bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary transition-colors border-0 cursor-pointer shadow-sm">
+          Kirim Kutipan
+        </button>
       </div>
     </div>
-    <div class="flex items-center justify-end gap-2 px-5 py-3 border-t border-surface-container-high bg-surface-container-low/30">
-      <button type="button" onclick="close_quote_modal()" class="px-4 py-1.5 rounded-full font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer">
-        Batal
-      </button>
-      <button type="button" id="btn-submit-quote" onclick="submit_quote_post()" class="px-5 py-1.5 rounded-full bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary transition-colors border-0 cursor-pointer shadow-sm">
-        Kirim Kutipan
-      </button>
+  </div>
+
+  <!-- Report Content / User Modal -->
+  <div id="report-modal"
+    class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+    <div
+      class="bg-surface-container-lowest rounded-2xl w-full max-w-md shadow-xl border border-outline-variant/30 p-6 flex flex-col gap-4">
+      <div class="flex items-center justify-between">
+        <h3 class="font-headline-sm text-headline-sm font-bold text-on-surface m-0" id="report-modal-title">Laporkan
+          Konten</h3>
+        <button type="button" onclick="close_report_modal()"
+          class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container transition-colors border-0 bg-transparent cursor-pointer">
+          <span class="material-symbols-outlined text-[20px]">close</span>
+        </button>
+      </div>
+
+      <input type="hidden" id="report-target-type" value="" />
+      <input type="hidden" id="report-target-id" value="" />
+
+      <p class="font-body-sm text-body-sm text-secondary m-0" id="report-modal-target-desc"></p>
+
+      <div>
+        <label class="font-label-md text-label-md text-on-surface font-semibold block mb-2">Pilih Alasan
+          Pelaporan</label>
+        <select id="report-reason-select"
+          class="w-full bg-surface-container-low rounded-xl p-3 font-body-sm text-body-sm text-on-surface border border-outline-variant outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container">
+          <option value="spam">Spam</option>
+          <option value="harassment">Pelecehan atau Perundungan (Harassment)</option>
+          <option value="hate_speech">Ujaran Kebencian (Hate Speech)</option>
+          <option value="inappropriate_content">Konten Tidak Pantas (Inappropriate Content)</option>
+          <option value="impersonation">Peniruan Identitas (Impersonation)</option>
+          <option value="misinformation">Informasi Palsu / Menyesatkan (Misinformation)</option>
+          <option value="other">Lainnya (Other)</option>
+        </select>
+      </div>
+
+      <div>
+        <label class="font-label-md text-label-md text-on-surface font-semibold block mb-1">Keterangan Tambahan
+          (Opsional)</label>
+        <textarea id="report-description" rows="3" maxlength="1000"
+          class="w-full bg-surface-container-low rounded-xl p-3 font-body-sm text-body-sm text-on-surface border border-outline-variant outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container resize-none"
+          placeholder="Jelaskan secara singkat masalah pada konten ini..."></textarea>
+      </div>
+
+      <div class="flex items-center justify-end gap-3 pt-2 border-t border-surface-container-high">
+        <button type="button" onclick="close_report_modal()"
+          class="px-4 py-2 rounded-full font-label-md text-label-md text-on-surface-variant hover:bg-surface-container transition-colors border-0 bg-transparent cursor-pointer">
+          Batal
+        </button>
+        <button type="button" id="confirm-submit-report-btn" onclick="submit_report_form()"
+          class="px-5 py-2 rounded-full bg-error text-on-error hover:opacity-90 font-label-md text-label-md transition-colors border-0 cursor-pointer shadow-sm">
+          Kirim Laporan
+        </button>
+      </div>
     </div>
   </div>
-</div>
-
-<!-- Report Content / User Modal -->
-<div id="report-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-  <div class="bg-surface-container-lowest rounded-2xl w-full max-w-md shadow-xl border border-outline-variant/30 p-6 flex flex-col gap-4">
-    <div class="flex items-center justify-between">
-      <h3 class="font-headline-sm text-headline-sm font-bold text-on-surface m-0" id="report-modal-title">Laporkan Konten</h3>
-      <button type="button" onclick="close_report_modal()" class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container transition-colors border-0 bg-transparent cursor-pointer">
-        <span class="material-symbols-outlined text-[20px]">close</span>
-      </button>
-    </div>
-
-    <input type="hidden" id="report-target-type" value=""/>
-    <input type="hidden" id="report-target-id" value=""/>
-
-    <p class="font-body-sm text-body-sm text-secondary m-0" id="report-modal-target-desc"></p>
-
-    <div>
-      <label class="font-label-md text-label-md text-on-surface font-semibold block mb-2">Pilih Alasan Pelaporan</label>
-      <select id="report-reason-select" class="w-full bg-surface-container-low rounded-xl p-3 font-body-sm text-body-sm text-on-surface border border-outline-variant outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container">
-        <option value="spam">Spam</option>
-        <option value="harassment">Pelecehan atau Perundungan (Harassment)</option>
-        <option value="hate_speech">Ujaran Kebencian (Hate Speech)</option>
-        <option value="inappropriate_content">Konten Tidak Pantas (Inappropriate Content)</option>
-        <option value="impersonation">Peniruan Identitas (Impersonation)</option>
-        <option value="misinformation">Informasi Palsu / Menyesatkan (Misinformation)</option>
-        <option value="other">Lainnya (Other)</option>
-      </select>
-    </div>
-
-    <div>
-      <label class="font-label-md text-label-md text-on-surface font-semibold block mb-1">Keterangan Tambahan (Opsional)</label>
-      <textarea id="report-description" rows="3" maxlength="1000" class="w-full bg-surface-container-low rounded-xl p-3 font-body-sm text-body-sm text-on-surface border border-outline-variant outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container resize-none" placeholder="Jelaskan secara singkat masalah pada konten ini..."></textarea>
-    </div>
-
-    <div class="flex items-center justify-end gap-3 pt-2 border-t border-surface-container-high">
-      <button type="button" onclick="close_report_modal()" class="px-4 py-2 rounded-full font-label-md text-label-md text-on-surface-variant hover:bg-surface-container transition-colors border-0 bg-transparent cursor-pointer">
-        Batal
-      </button>
-      <button type="button" id="confirm-submit-report-btn" onclick="submit_report_form()" class="px-5 py-2 rounded-full bg-error text-on-error hover:opacity-90 font-label-md text-label-md transition-colors border-0 cursor-pointer shadow-sm">
-        Kirim Laporan
-      </button>
-    </div>
-  </div>
-</div>
 
 </body>
+
 </html>

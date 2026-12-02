@@ -3366,6 +3366,9 @@ function reset_composer_draft_mode() {
 
   $('#post-textarea').val('');
   clear_composer_images(true);
+  if (typeof toggle_composer_poll_mode === 'function') {
+    toggle_composer_poll_mode(false);
+  }
   hide_composer_error();
   $('#editing-draft-banner').addClass('hidden');
   update_autosave_status('idle');
@@ -3628,6 +3631,11 @@ function submit_rich_post() {
 
   const content = ($('#post-textarea').val() || '').trim();
   const totalImages = window.composerExistingImages.length + window.composerImages.length;
+
+  if (window.composerPollMode) {
+    submit_composer_poll(content, totalImages);
+    return;
+  }
 
   if (!content && totalImages === 0) {
     show_composer_error('Tulis isi postingan atau pilih minimal satu gambar.');
@@ -5750,15 +5758,19 @@ function load_top_performing_posts(page) {
       posts.forEach(p => {
         const snippet = escapeHtml(p.comment || (p.images_count ? `[${p.images_count} Gambar]` : '(Postingan)'));
         const rateStr = p.engagement_rate_available ? `${p.engagement_rate}% ER` : 'ER -';
+        const pollBadgeHtml = p.post_type === 'poll'
+          ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container text-[10px] font-semibold mr-1.5">Polling · ${Number(p.poll_votes || 0)} suara</span>`
+          : '';
         html += `
           <div class="p-space-md rounded-xl bg-surface-container-low/60 border border-outline-variant/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div class="min-w-0 flex-1">
-              <p class="font-body-sm text-body-sm text-on-surface font-medium line-clamp-2 m-0">${snippet}</p>
+              <p class="font-body-sm text-body-sm text-on-surface font-medium line-clamp-2 m-0">${pollBadgeHtml}${snippet}</p>
               <div class="font-caption text-caption text-on-surface-variant mt-1 flex flex-wrap gap-3">
                 <span>${p.impressions} tayangan</span>
                 <span>${p.likes} likes</span>
                 <span>${p.comments} komentar</span>
                 <span>${p.reposts + p.quotes} repost/quote</span>
+                ${p.post_type === 'poll' ? `<span>${Number(p.poll_votes || 0)} suara polling</span>` : ''}
                 <span class="font-semibold text-primary">${rateStr}</span>
               </div>
             </div>
@@ -5832,9 +5844,451 @@ function load_post_analytics(postId, rangeKey) {
       ].join(''));
 
       _render_analytics_svg_chart('#post-analytics-chart', res.performance_series || [], 'impressions', 'Tayangan', 'engagement', 'Engagement');
+
+      const $pollSection = $('#post-analytics-poll-section');
+      if ($pollSection.length) {
+        if (res.poll_analytics) {
+          const pa = res.poll_analytics;
+          $pollSection.removeClass('hidden');
+          $('#post-analytics-poll-status-badge')
+            .text(pa.is_closed ? 'Ditutup' : 'Aktif')
+            .attr('class', pa.is_closed
+              ? 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-surface-container-high text-on-surface-variant'
+              : 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-primary-container text-on-primary');
+
+          const partText = pa.participation_rate_available ? `${pa.participation_rate}%` : 'Belum tersedia';
+          const partSub = pa.participation_rate_available ? 'Total Suara / Tayangan' : 'Tayangan = 0';
+          $('#post-analytics-poll-metrics').html([
+            _metric_card_html('Total Suara', pa.total_votes || 0),
+            _metric_card_html('Suara Periode', pa.period_votes || 0),
+            _metric_card_html('Partisipasi Polling', partText, partSub),
+            _metric_card_html('Status Polling', pa.is_closed ? 'Berakhir' : 'Berjalan'),
+          ].join(''));
+
+          let optHtml = '';
+          (pa.options || []).forEach(opt => {
+            const pct = Number(opt.percentage || 0);
+            optHtml += _breakdown_row_html(`${opt.text} (${pct}%)`, opt.votes || 0, Math.max(1, pa.total_votes || 0));
+          });
+          $('#post-analytics-poll-options').html(optHtml);
+        } else {
+          $pollSection.addClass('hidden');
+        }
+      }
     },
     error: function (xhr) {
       handle_ajax_error(xhr, 'Gagal memuat detail analitik postingan.');
+    }
+  });
+}
+
+// ==========================================
+// POLLS & VOTING SYSTEM UI / AJAX
+// ==========================================
+
+window.composerPollMode = false;
+window.pollLoadingMap = {};
+
+function toggle_composer_poll_mode(forceState) {
+  const nextState = typeof forceState === 'boolean' ? forceState : !window.composerPollMode;
+  window.composerPollMode = nextState;
+
+  const $builder = $('#post-poll-builder');
+  const $btn = $('#post-poll-toggle-btn');
+  const $textarea = $('#post-textarea');
+
+  if (nextState) {
+    $builder.removeClass('hidden');
+    $btn.addClass('bg-secondary-container text-primary font-semibold');
+    $textarea.attr('placeholder', 'Tulis pertanyaan polling Anda...');
+    if ($('#poll-options-inputs .poll-option-row').length < 2) {
+      reset_poll_option_inputs();
+    }
+  } else {
+    $builder.addClass('hidden');
+    $btn.removeClass('bg-secondary-container text-primary font-semibold');
+    $textarea.attr('placeholder', "What's on your mind?");
+    reset_poll_option_inputs();
+    $('#poll-duration-select').val('24h');
+  }
+}
+
+function reset_poll_option_inputs() {
+  const $wrap = $('#poll-options-inputs');
+  if (!$wrap.length) return;
+  $wrap.empty();
+  add_poll_option_input();
+  add_poll_option_input();
+}
+
+function add_poll_option_input(initialVal) {
+  const $wrap = $('#poll-options-inputs');
+  if (!$wrap.length) return;
+  const curCount = $wrap.find('.poll-option-row').length;
+  if (curCount >= 6) return;
+
+  const idx = curCount + 1;
+  const rowHtml = `
+    <div class="flex items-center gap-2 poll-option-row">
+      <input type="text"
+             maxlength="100"
+             value="${escapeHtml(initialVal || '')}"
+             placeholder="Pilihan ${idx}"
+             class="poll-option-input flex-1 bg-surface-container-lowest rounded-lg px-3 py-1.5 font-body-sm text-body-sm text-on-surface placeholder:text-on-surface-variant border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container" />
+      <button type="button"
+              onclick="remove_poll_option_input(this)"
+              class="poll-remove-option-btn p-1 rounded-full hover:bg-error-container text-on-surface-variant hover:text-error border-0 bg-transparent cursor-pointer ${curCount < 2 ? 'hidden' : ''}"
+              title="Hapus pilihan"
+              aria-label="Hapus pilihan">
+        <span class="material-symbols-outlined text-[18px]">close</span>
+      </button>
+    </div>
+  `;
+  $wrap.append(rowHtml);
+  sync_poll_builder_controls();
+}
+
+function remove_poll_option_input(btnEl) {
+  const $wrap = $('#poll-options-inputs');
+  if ($wrap.find('.poll-option-row').length <= 2) return;
+  $(btnEl).closest('.poll-option-row').remove();
+  sync_poll_builder_controls();
+}
+
+function sync_poll_builder_controls() {
+  const $rows = $('#poll-options-inputs .poll-option-row');
+  const count = $rows.length;
+  $rows.each(function (i) {
+    $(this).find('.poll-option-input').attr('placeholder', `Pilihan ${i + 1}`);
+    $(this).find('.poll-remove-option-btn').toggleClass('hidden', count <= 2);
+  });
+  $('#poll-add-option-btn')
+    .prop('disabled', count >= 6)
+    .toggleClass('opacity-50 cursor-not-allowed', count >= 6);
+}
+
+function submit_composer_poll(questionText, totalImages) {
+  const question = (questionText || '').trim();
+  if (!question) {
+    show_composer_error('Pertanyaan polling wajib diisi.');
+    $('#post-textarea').focus();
+    return;
+  }
+  if (question.length > 500) {
+    show_composer_error('Panjang pertanyaan polling maksimal 500 karakter.');
+    return;
+  }
+  if (totalImages > COMPOSER_MAX_IMAGES) {
+    show_composer_error(`Maksimal ${COMPOSER_MAX_IMAGES} gambar per postingan.`);
+    return;
+  }
+
+  const options = [];
+  const seenNorm = new Set();
+  let hasEmpty = false;
+  let hasDuplicate = false;
+
+  $('#poll-options-inputs .poll-option-input').each(function () {
+    const val = ($(this).val() || '').trim();
+    if (!val) {
+      hasEmpty = true;
+      return false;
+    }
+    const norm = val.replace(/\s+/g, ' ').toLowerCase();
+    if (seenNorm.has(norm)) {
+      hasDuplicate = true;
+      return false;
+    }
+    seenNorm.add(norm);
+    options.push(val);
+  });
+
+  if (hasEmpty) {
+    show_composer_error('Semua kolom pilihan polling wajib diisi.');
+    return;
+  }
+  if (hasDuplicate) {
+    show_composer_error('Pilihan polling tidak boleh duplikat.');
+    return;
+  }
+  if (options.length < 2 || options.length > 6) {
+    show_composer_error('Polling harus memiliki 2 hingga 6 pilihan.');
+    return;
+  }
+
+  const duration = $('#poll-duration-select').val() || '24h';
+  const selectedCommunityId = ($('#post-community-select').val() || '').trim();
+
+  const fd = new FormData();
+  fd.append('post_type', 'poll');
+  fd.append('question', question);
+  fd.append('comment_give', question);
+  fd.append('options', JSON.stringify(options));
+  fd.append('duration', duration);
+  fd.append('date_give', new Date().toISOString());
+  if (selectedCommunityId) {
+    fd.append('community_id', selectedCommunityId);
+  }
+  window.composerImages.forEach(item => {
+    fd.append('images', item.file);
+  });
+
+  const $btn = $('#post-submit-btn');
+  const originalHtml = $btn.html();
+  $btn.prop('disabled', true).addClass('opacity-75 cursor-not-allowed')
+    .html('<i class="fa fa-spinner fa-spin text-[13px]"></i><span>Mengunggah...</span>');
+
+  $.ajax({
+    type: 'POST',
+    url: '/api/polls',
+    data: fd,
+    contentType: false,
+    processData: false,
+    success: function (res) {
+      if (res.result === 'success') {
+        reset_composer_draft_mode();
+        toggle_composer_poll_mode(false);
+        fetch_drafts_count();
+        get_posts('', window.currentFeedTab || 'following', '', false);
+      } else {
+        show_composer_error(res.msg || 'Gagal membuat polling.');
+      }
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal membuat polling.';
+      show_composer_error(msg);
+    },
+    complete: function () {
+      $btn.prop('disabled', false).removeClass('opacity-75 cursor-not-allowed').html(originalHtml);
+    }
+  });
+}
+
+function format_poll_remaining_time(poll) {
+  if (!poll || poll.is_closed) {
+    return 'Polling berakhir';
+  }
+  const secs = Math.max(0, Number(poll.remaining_seconds || 0));
+  if (secs <= 0 && poll.ends_at) {
+    const diffMs = new Date(poll.ends_at).getTime() - Date.now();
+    if (diffMs <= 0) return 'Polling berakhir';
+    return _format_secs_remaining(Math.floor(diffMs / 1000));
+  }
+  return _format_secs_remaining(secs);
+}
+
+function _format_secs_remaining(secs) {
+  if (secs <= 0) return 'Polling berakhir';
+  const days = Math.floor(secs / 86400);
+  if (days >= 1) return `Sisa ${days} hari`;
+  const hours = Math.floor(secs / 3600);
+  if (hours >= 1) return `Sisa ${hours} jam`;
+  const mins = Math.max(1, Math.floor(secs / 60));
+  return `Sisa ${mins} menit`;
+}
+
+function render_poll_card_html(postObj, targetPostId, isStitch) {
+  const poll = postObj && postObj.poll ? postObj.poll : null;
+  if (!poll || !Array.isArray(poll.options)) return '';
+
+  const isClosed = Boolean(poll.is_closed);
+  const isOwner = Boolean(poll.is_owner || postObj.is_mine);
+  const hasVoted = Boolean(poll.has_voted && poll.user_vote);
+  const showResults = hasVoted || isClosed || isOwner;
+  const totalVotes = Number(poll.total_votes || 0);
+  const timeLabel = format_poll_remaining_time(poll);
+
+  const postCommentClean = String(postObj.comment || '').trim();
+  const questionClean = String(poll.question || '').trim();
+  const showQuestionHeader = Boolean(questionClean && questionClean !== postCommentClean);
+
+  let optionsHtml = '';
+  poll.options.forEach(opt => {
+    const optId = String(opt.id || '');
+    const optText = escapeHtml(opt.text || '');
+    const votes = Number(opt.votes || 0);
+    const pct = Number(opt.percentage || 0);
+    const pctDisplay = Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+    const isSelected = Boolean(hasVoted && poll.user_vote === optId);
+    const isInteractive = !isClosed && !isOwner;
+
+    const progressWidth = showResults ? `${Math.min(100, Math.max(0, pct))}%` : '0%';
+    const checkIcon = isSelected
+      ? `<span class="material-symbols-outlined text-[16px] text-primary shrink-0">check_circle</span>`
+      : (!showResults && isInteractive
+        ? `<span class="w-4 h-4 rounded-full border border-outline inline-block shrink-0"></span>`
+        : '');
+
+    const metaHtml = showResults
+      ? `<div class="poll-option-meta">
+           <span class="text-on-surface-variant text-[11px]">${votes} suara</span>
+           <span class="font-bold text-on-surface min-w-[38px] text-right">${pctDisplay}</span>
+         </div>`
+      : '';
+
+    const clickAttr = isInteractive
+      ? `onclick="vote_poll_option('${escapeHtml(targetPostId)}', '${escapeHtml(optId)}', event)"`
+      : 'disabled aria-disabled="true"';
+
+    optionsHtml += `
+      <button type="button"
+              ${clickAttr}
+              class="poll-option-btn ${isSelected ? 'is-selected' : ''}"
+              data-option-id="${escapeHtml(optId)}"
+              aria-pressed="${isSelected ? 'true' : 'false'}">
+        <div class="poll-option-progress" style="width:${progressWidth}"></div>
+        <div class="poll-option-content">
+          ${checkIcon}
+          <span class="font-label-md text-body-sm text-on-surface ${isSelected ? 'font-bold text-primary' : 'font-medium'} truncate">${optText}</span>
+        </div>
+        ${metaHtml}
+      </button>
+    `;
+  });
+
+  const statusPill = isClosed
+    ? `<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-semibold text-[11px]">Ditutup</span>`
+    : `<span class="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-semibold text-[11px]">Aktif</span>`;
+
+  const unvoteBtn = (hasVoted && !isClosed && !isOwner)
+    ? `<button type="button" onclick="remove_poll_vote('${escapeHtml(targetPostId)}', event)" class="font-caption text-caption text-primary hover:underline border-0 bg-transparent cursor-pointer p-0">Cabut suara</button>`
+    : '';
+
+  const ownerNote = isOwner && !isClosed
+    ? `<span class="font-caption text-caption text-on-surface-variant italic">Pemilik polling</span>`
+    : '';
+
+  return `
+    <div class="poll-card" id="poll-card-${escapeHtml(targetPostId)}" data-poll-post-id="${escapeHtml(targetPostId)}">
+      ${showQuestionHeader ? `<p class="font-label-md text-body-sm font-semibold text-on-surface mb-2 mt-0">${escapeHtml(questionClean)}</p>` : ''}
+      <div class="flex flex-col gap-2">
+        ${optionsHtml}
+      </div>
+      <div id="poll-error-${escapeHtml(targetPostId)}" class="hidden mt-2 px-2.5 py-1 rounded-lg bg-error-container text-on-error-container font-caption text-xs"></div>
+      <div class="flex items-center justify-between gap-2 flex-wrap mt-2.5 pt-2 border-t border-outline-variant/30 font-caption text-caption text-on-surface-variant">
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="font-semibold text-on-surface">${totalVotes} suara</span>
+          <span>·</span>
+          <span>${escapeHtml(timeLabel)}</span>
+          ${statusPill}
+        </div>
+        <div class="flex items-center gap-2">
+          ${unvoteBtn}
+          ${ownerNote}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function _rerender_poll_container(postId, updatedPoll) {
+  if (!postId || !updatedPoll) return;
+  window.postsCache = window.postsCache || {};
+  const existingPost = window.postsCache[postId] || { _id: postId, post_type: 'poll' };
+  existingPost.poll = updatedPoll;
+  window.postsCache[postId] = existingPost;
+
+  const $containers = $(`[id="post-poll-container-${postId}"]`);
+  $containers.each(function () {
+    const isStitch = !$(this).closest('.box').length;
+    $(this).html(render_poll_card_html(existingPost, postId, isStitch));
+  });
+}
+
+function vote_poll_option(postId, optionId, event) {
+  if (event) event.stopPropagation();
+  if (!postId || !optionId || window.pollLoadingMap[postId]) return;
+
+  window.pollLoadingMap[postId] = true;
+  const $card = $(`[id="poll-card-${postId}"]`);
+  const $err = $(`[id="poll-error-${postId}"]`);
+  $err.addClass('hidden').text('');
+
+  // Loading state on buttons
+  $card.find('.poll-option-btn').prop('disabled', true).addClass('opacity-75');
+
+  $.ajax({
+    type: 'POST',
+    url: `/api/polls/${encodeURIComponent(postId)}/vote`,
+    contentType: 'application/json',
+    data: JSON.stringify({ option_id: optionId }),
+    success: function (res) {
+      if (res.result === 'success' && res.poll) {
+        _rerender_poll_container(postId, res.poll);
+      } else {
+        $err.removeClass('hidden').text(res.msg || 'Gagal mencatat suara.');
+        refresh_poll_results(postId);
+      }
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal mencatat suara.';
+      if (xhr.responseJSON && xhr.responseJSON.poll) {
+        _rerender_poll_container(postId, xhr.responseJSON.poll);
+        $(`[id="poll-error-${postId}"]`).removeClass('hidden').text(msg);
+      } else {
+        $card.find('.poll-option-btn').prop('disabled', false).removeClass('opacity-75');
+        $err.removeClass('hidden').text(msg);
+      }
+    },
+    complete: function () {
+      window.pollLoadingMap[postId] = false;
+    }
+  });
+}
+
+function remove_poll_vote(postId, event) {
+  if (event) event.stopPropagation();
+  if (!postId || window.pollLoadingMap[postId]) return;
+
+  window.pollLoadingMap[postId] = true;
+  const $card = $(`[id="poll-card-${postId}"]`);
+  const $err = $(`[id="poll-error-${postId}"]`);
+  $err.addClass('hidden').text('');
+  $card.find('.poll-option-btn').prop('disabled', true).addClass('opacity-75');
+
+  $.ajax({
+    type: 'DELETE',
+    url: `/api/polls/${encodeURIComponent(postId)}/vote`,
+    success: function (res) {
+      if (res.result === 'success' && res.poll) {
+        _rerender_poll_container(postId, res.poll);
+      } else {
+        $err.removeClass('hidden').text(res.msg || 'Gagal mencabut suara.');
+        $card.find('.poll-option-btn').prop('disabled', false).removeClass('opacity-75');
+      }
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal mencabut suara.';
+      $card.find('.poll-option-btn').prop('disabled', false).removeClass('opacity-75');
+      $err.removeClass('hidden').text(msg);
+    },
+    complete: function () {
+      window.pollLoadingMap[postId] = false;
+    }
+  });
+}
+
+function refresh_poll_results(postId) {
+  if (!postId) return;
+  $.ajax({
+    type: 'GET',
+    url: `/api/polls/${encodeURIComponent(postId)}/results`,
+    success: function (res) {
+      if (res.result === 'success' && res.poll) {
+        _rerender_poll_container(postId, res.poll);
+      }
     }
   });
 }
