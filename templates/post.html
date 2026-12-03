@@ -209,6 +209,16 @@
             <span class="font-label-md text-label-md">Analytics</span>
           </a>
           <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/scheduled-posts">
+            <span class="material-symbols-outlined text-[22px]">schedule_send</span>
+            <span class="font-label-md text-label-md">Scheduled</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/content-calendar">
+            <span class="material-symbols-outlined text-[22px]">calendar_month</span>
+            <span class="font-label-md text-label-md">Calendar</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
             href="/user/{{ user_info.username | e }}">
             <span class="material-symbols-outlined text-[22px]">person</span>
             <span class="font-label-md text-label-md">Profile</span>
@@ -350,6 +360,23 @@
                   </button>
                 </div>
 
+                <!-- Confirmation Banner (Scheduled Post Feedback) -->
+                <div id="post-composer-schedule-success"
+                  class="hidden mt-space-xs px-space-sm py-2 rounded-lg bg-secondary-container text-on-secondary-container font-label-sm text-label-sm flex items-center justify-between gap-2 flex-wrap">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="material-symbols-outlined text-[16px] text-primary shrink-0">event_available</span>
+                    <span id="post-composer-schedule-success-text">Postingan berhasil dijadwalkan.</span>
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <a href="/scheduled-posts" class="font-caption text-caption text-primary font-semibold hover:underline no-underline">Lihat Antrean</a>
+                    <a href="/content-calendar" class="font-caption text-caption text-primary font-semibold hover:underline no-underline">Kalender</a>
+                    <button type="button" onclick="$('#post-composer-schedule-success').addClass('hidden')"
+                      class="border-0 bg-transparent text-inherit cursor-pointer p-0.5 leading-none" aria-label="Tutup notifikasi jadwal">
+                      <span class="material-symbols-outlined text-[16px]">close</span>
+                    </button>
+                  </div>
+                </div>
+
                 <!-- Image Preview Grid -->
                 <div id="post-image-preview-container"
                   class="hidden mt-space-sm p-space-sm rounded-xl bg-surface-container-low/70 border border-outline-variant/40">
@@ -402,6 +429,45 @@
                   </div>
                 </div>
 
+                <!-- Schedule Post Panel (Hidden by default) -->
+                <div id="post-schedule-panel"
+                  class="hidden mt-space-sm p-space-md rounded-xl bg-surface-container-low/80 border border-outline-variant/50">
+                  <div class="flex items-center justify-between mb-space-xs">
+                    <div class="flex items-center gap-1.5 text-primary font-label-md text-label-md font-semibold">
+                      <span class="material-symbols-outlined text-[18px]">schedule_send</span>
+                      <span>Jadwalkan Publikasi</span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <a href="/scheduled-posts" class="font-caption text-caption text-primary hover:underline no-underline">Kelola Jadwal</a>
+                      <button type="button" onclick="toggle_composer_schedule_mode(false)"
+                        class="font-caption text-caption text-error hover:underline border-0 bg-transparent cursor-pointer p-0">
+                        Tutup
+                      </button>
+                    </div>
+                  </div>
+                  <div class="flex flex-col sm:flex-row sm:items-center gap-2 mb-space-xs">
+                    <input type="datetime-local" id="post-schedule-datetime"
+                      oninput="update_composer_schedule_preview()"
+                      class="flex-1 bg-surface-container-lowest rounded-lg px-3 py-1.5 font-body-sm text-body-sm text-on-surface border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container" />
+                    <span id="post-schedule-tz-label"
+                      class="px-2.5 py-1 rounded-full bg-surface-container text-on-surface-variant font-caption text-caption shrink-0">UTC</span>
+                  </div>
+                  <p id="post-schedule-preview-text" class="font-caption text-caption text-on-surface-variant mb-space-sm m-0">
+                    Pilih tanggal dan jam di masa depan untuk menjadwalkan postingan ini.
+                  </p>
+                  <div class="flex items-center justify-end gap-2">
+                    <button type="button" onclick="toggle_composer_schedule_mode(false)"
+                      class="px-3 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">
+                      Batal
+                    </button>
+                    <button type="button" id="post-schedule-confirm-btn" onclick="submit_scheduled_post()"
+                      class="px-4 py-1.5 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-sm text-label-sm border-0 cursor-pointer shadow-sm flex items-center gap-1">
+                      <span class="material-symbols-outlined text-[16px]">event_available</span>
+                      <span>Konfirmasi Jadwal</span>
+                    </button>
+                  </div>
+                </div>
+
                 <!-- Hidden File Input -->
                 <input id="post-image-input" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
                   multiple class="hidden" />
@@ -419,6 +485,12 @@
                       title="Buat Polling (2-6 pilihan)">
                       <span class="material-symbols-outlined text-[20px]">poll</span>
                       <span class="font-label-sm text-label-sm">Polling</span>
+                    </button>
+                    <button type="button" id="post-schedule-toggle-btn" onclick="toggle_composer_schedule_mode()"
+                      class="flex items-center gap-1.5 px-space-sm py-1.5 hover:bg-surface-container hover:text-primary transition-colors rounded-full border-0 bg-transparent cursor-pointer text-on-surface-variant"
+                      title="Jadwalkan Postingan untuk waktu mendatang">
+                      <span class="material-symbols-outlined text-[20px]">schedule</span>
+                      <span class="font-label-sm text-label-sm">Jadwalkan</span>
                     </button>
                     <select id="post-community-select" aria-label="Pilih target audiens"
                       class="px-2.5 py-1 rounded-full bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm border border-outline-variant/40 focus:outline-none focus:ring-1 focus:ring-primary-container max-w-[175px]">
