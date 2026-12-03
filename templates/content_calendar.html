@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Content Calendar | Sweeter</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200"/>
+  <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/font-awesome/4.7.0/css/font-awesome.min.css"/>
+  <link rel="stylesheet" href="{{ url_for('static', filename='mystyle.css') }}"/>
+  <script src="https://code.jquery.com/jquery-3.4.1.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            "surface-container-highest": "#e3e2e0", "surface-dim": "#dbdad8",
+            "background": "#faf9f7", "surface-container-high": "#e9e8e6",
+            "on-primary": "#ffffff", "on-secondary-fixed-variant": "#4e4542",
+            "on-primary-fixed": "#321112", "primary-fixed": "#ffdad9",
+            "on-surface-variant": "#514443", "on-error-container": "#93000a",
+            "on-tertiary-fixed": "#2f1314", "inverse-on-surface": "#f1f1ef",
+            "secondary-container": "#ecdcd8", "error": "#ba1a1a",
+            "tertiary-fixed": "#ffdad9", "outline": "#837373",
+            "on-secondary-fixed": "#211a18", "surface-tint": "#805252",
+            "inverse-primary": "#f3b8b7", "primary-fixed-dim": "#f3b8b7",
+            "on-background": "#1a1c1b", "inverse-surface": "#2f3130",
+            "on-tertiary-fixed-variant": "#613d3d", "secondary-fixed": "#eedfdb",
+            "on-error": "#ffffff", "surface-container-lowest": "#ffffff",
+            "on-tertiary": "#ffffff", "on-tertiary-container": "#c99a99",
+            "primary-container": "#583030", "surface": "#faf9f7",
+            "surface-container": "#efeeec", "tertiary-container": "#543232",
+            "surface-container-low": "#f4f3f1", "secondary": "#675c59",
+            "on-surface": "#1a1c1b", "tertiary-fixed-dim": "#ecbab9",
+            "on-secondary-container": "#6b605d", "secondary-fixed-dim": "#d2c3c0",
+            "surface-variant": "#e3e2e0", "surface-bright": "#faf9f7",
+            "on-primary-fixed-variant": "#653b3b", "primary": "#3e1b1b",
+            "error-container": "#ffdad6", "on-secondary": "#ffffff",
+            "outline-variant": "#d5c2c1", "on-primary-container": "#cf9897",
+            "tertiary": "#3b1d1d"
+          },
+          borderRadius: { DEFAULT: "0.25rem", lg: "0.5rem", xl: "0.75rem", full: "9999px" },
+          spacing: {
+            "gutter-desktop": "2rem", "space-md": "1rem", "margin-desktop": "2.5rem",
+            "margin-tablet": "1.5rem", "margin": "1rem", "space-xs": "0.25rem",
+            "gutter": "1.25rem", "space-2xl": "3rem", "space-xl": "2rem",
+            "space-lg": "1.5rem", "space-sm": "0.5rem"
+          },
+          fontFamily: {
+            "body-md": ["Manrope"], "headline-xl-mobile": ["Manrope"],
+            "headline-lg": ["Manrope"], "body-sm": ["Manrope"],
+            "label-md": ["Manrope"], "headline-xl": ["Manrope"],
+            "headline-sm": ["Manrope"], "body-lg": ["Manrope"],
+            "caption": ["Manrope"], "label-sm": ["Manrope"]
+          },
+          fontSize: {
+            "body-md": ["0.9375rem", { lineHeight: "1.5rem", letterSpacing: "-0.005em", fontWeight: "400" }],
+            "headline-lg": ["1.5rem", { lineHeight: "2rem", letterSpacing: "-0.02em", fontWeight: "600" }],
+            "body-sm": ["0.875rem", { lineHeight: "1.375rem", letterSpacing: "0em", fontWeight: "400" }],
+            "label-md": ["0.875rem", { lineHeight: "1.25rem", letterSpacing: "0em", fontWeight: "600" }],
+            "headline-sm": ["1.25rem", { lineHeight: "1.75rem", letterSpacing: "-0.015em", fontWeight: "600" }],
+            "caption": ["0.6875rem", { lineHeight: "0.875rem", letterSpacing: "0.03em", fontWeight: "500" }],
+            "label-sm": ["0.75rem", { lineHeight: "1rem", letterSpacing: "0.02em", fontWeight: "500" }]
+          }
+        }
+      }
+    };
+  </script>
+</head>
+
+<body class="bg-background font-body-md text-body-md text-on-surface antialiased">
+
+<header class="fixed top-0 left-0 right-0 z-40 bg-surface/80 backdrop-blur-xl shadow-[0_1px_8px_rgba(88,48,48,0.04)]">
+  <div class="h-16 max-w-7xl mx-auto px-4 md:px-margin-desktop flex items-center justify-between">
+    <div class="flex items-center gap-space-sm">
+      <a href="/" class="font-headline-sm text-headline-sm text-primary font-bold tracking-tight no-underline">Sweeter</a>
+    </div>
+    <nav class="hidden lg:flex items-center gap-space-md">
+      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline" href="/">Timeline</a>
+      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline" href="/drafts">Drafts</a>
+      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline" href="/scheduled-posts">Scheduled</a>
+      <a aria-current="page" class="px-space-md py-space-xs transition-colors bg-secondary-container text-on-secondary-container font-semibold rounded-full no-underline" href="/content-calendar">Calendar</a>
+      <a class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full no-underline" href="/analytics">Analytics</a>
+    </nav>
+    <div class="flex items-center gap-space-md">
+      <div class="flex items-center gap-space-sm">
+        <span class="font-label-md text-label-md text-on-surface hidden sm:inline-block">{{ user_info.profile_name | e }}</span>
+        <a href="/user/{{ user_info.username | e }}">
+          <img alt="Profile" class="w-8 h-8 rounded-full object-cover cursor-pointer"
+               src="/static/{{ user_info.profile_pic_real | e }}"
+               onerror="this.src='/static/profile_pics/profile_placeholder.png'"/>
+        </a>
+      </div>
+      <form action="/sign_out" method="post" class="inline m-0">
+        <button type="submit" class="px-space-md py-space-xs text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md rounded-full hover:bg-surface-container border-0 bg-transparent cursor-pointer">
+          Sign Out
+        </button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<div class="max-w-7xl mx-auto px-4 md:px-margin-desktop">
+
+  <!-- ===== LEFT SIDEBAR ===== -->
+  <aside class="hidden md:flex fixed top-16 left-[max(1rem,calc((100vw-80rem)/2+2.5rem))] h-[calc(100vh-4rem)] w-[240px] z-30 flex-col justify-between py-space-lg pr-space-md bg-transparent">
+    <div class="flex flex-col gap-space-lg">
+      <nav class="flex flex-col gap-space-xs">
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/">
+          <span class="material-symbols-outlined text-[22px]">home</span>
+          <span class="font-label-md text-label-md">Home</span>
+        </a>
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/explore">
+          <span class="material-symbols-outlined text-[22px]">explore</span>
+          <span class="font-label-md text-label-md">Explore</span>
+        </a>
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/communities">
+          <span class="material-symbols-outlined text-[22px]">groups</span>
+          <span class="font-label-md text-label-md">Communities</span>
+        </a>
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/analytics">
+          <span class="material-symbols-outlined text-[22px]">analytics</span>
+          <span class="font-label-md text-label-md">Analytics</span>
+        </a>
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/scheduled-posts">
+          <span class="material-symbols-outlined text-[22px]">schedule_send</span>
+          <span class="font-label-md text-label-md">Scheduled</span>
+        </a>
+        <a aria-current="page" class="flex items-center gap-space-md px-space-md py-space-sm rounded-full transition-all bg-secondary-container text-on-secondary-container font-semibold no-underline" href="/content-calendar">
+          <span class="material-symbols-outlined text-[22px]">calendar_month</span>
+          <span class="font-label-md text-label-md">Calendar</span>
+        </a>
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/drafts">
+          <span class="material-symbols-outlined text-[22px]">drafts</span>
+          <span class="font-label-md text-label-md">Drafts</span>
+        </a>
+        <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline" href="/user/{{ user_info.username | e }}">
+          <span class="material-symbols-outlined text-[22px]">person</span>
+          <span class="font-label-md text-label-md">Profile</span>
+        </a>
+      </nav>
+      <a href="/?open_schedule=1" class="w-full flex items-center justify-center gap-space-xs py-space-sm px-space-lg bg-primary-container text-on-primary rounded-full font-label-md text-label-md hover:bg-primary transition-all shadow-[0_4px_16px_-2px_rgba(88,48,48,0.2)] no-underline">
+        <span class="material-symbols-outlined text-[20px]">schedule_send</span>
+        <span>Jadwalkan Post</span>
+      </a>
+    </div>
+    <a href="/user/{{ user_info.username | e }}"
+       class="flex items-center justify-between p-space-sm rounded-xl bg-surface-container-low hover:bg-surface-container transition-colors cursor-pointer no-underline">
+      <div class="flex items-center gap-space-sm min-w-0">
+        <img alt="Profile" class="w-10 h-10 rounded-full object-cover flex-shrink-0"
+             src="/static/{{ user_info.profile_pic_real | e }}"
+             onerror="this.src='/static/profile_pics/profile_placeholder.png'"/>
+        <div class="flex flex-col min-w-0">
+          <span class="font-label-md text-label-md text-on-surface truncate">{{ user_info.profile_name | e }}</span>
+          <span class="font-caption text-caption text-on-surface-variant truncate">@{{ user_info.username | e }}</span>
+        </div>
+      </div>
+      <span class="material-symbols-outlined text-on-surface-variant text-[20px]">more_horiz</span>
+    </a>
+  </aside>
+
+  <!-- ===== MAIN CALENDAR WORKSPACE ===== -->
+  <div class="pl-0 md:pl-[264px] min-h-screen">
+    <main class="pt-20 pb-12 max-w-5xl mx-auto">
+
+      <!-- Calendar Top Bar -->
+      <section class="bg-surface-container-lowest rounded-2xl p-space-md md:p-space-lg shadow-sm border border-outline-variant/25 mb-space-md">
+        <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 mb-space-md">
+          <div>
+            <h1 class="font-headline-lg text-headline-lg font-bold text-primary m-0">Content Calendar</h1>
+            <p class="font-body-sm text-body-sm text-on-surface-variant m-0">
+              Rencanakan, pantau, dan kelola postingan terjadwal &amp; riwayat publikasi Anda.
+            </p>
+          </div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <select id="calendar-tz-select" onchange="change_calendar_timezone(this.value)" aria-label="Zona waktu kalender"
+                    class="px-3 py-1.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant/60">
+              <option value="UTC">UTC</option>
+              <option value="Asia/Jakarta">Asia/Jakarta (WIB, +07:00)</option>
+              <option value="Asia/Makassar">Asia/Makassar (WITA, +08:00)</option>
+              <option value="Asia/Jayapura">Asia/Jayapura (WIT, +09:00)</option>
+              <option value="Asia/Singapore">Asia/Singapore (+08:00)</option>
+              <option value="Asia/Tokyo">Asia/Tokyo (+09:00)</option>
+              <option value="Europe/London">Europe/London</option>
+              <option value="America/New_York">America/New_York</option>
+              <option value="America/Los_Angeles">America/Los_Angeles</option>
+            </select>
+            <a href="/scheduled-posts" class="px-3.5 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm no-underline flex items-center gap-1">
+              <span class="material-symbols-outlined text-[16px]">list_alt</span>
+              <span>Antrean</span>
+            </a>
+            <a href="/?open_schedule=1" class="px-3.5 py-1.5 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-sm text-label-sm no-underline flex items-center gap-1 shadow-sm">
+              <span class="material-symbols-outlined text-[16px]">add</span>
+              <span>Jadwalkan Post</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Navigation & View Controls -->
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-space-sm border-t border-surface-container-high">
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="navigate_calendar(-1)" class="p-2 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface border-0 cursor-pointer" title="Periode Sebelumnya">
+              <span class="material-symbols-outlined text-[20px]">chevron_left</span>
+            </button>
+            <h2 id="calendar-period-title" class="font-headline-sm text-headline-sm font-bold text-on-surface min-w-[175px] text-center m-0">-</h2>
+            <button type="button" onclick="navigate_calendar(1)" class="p-2 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface border-0 cursor-pointer" title="Periode Berikutnya">
+              <span class="material-symbols-outlined text-[20px]">chevron_right</span>
+            </button>
+            <button type="button" onclick="navigate_calendar(0)" class="px-3 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">
+              Hari Ini
+            </button>
+          </div>
+
+          <div class="flex items-center gap-2 flex-wrap">
+            <div class="inline-flex rounded-full bg-surface-container p-1">
+              <button type="button" id="cal-view-month" onclick="set_calendar_view('month')"
+                      class="px-3 py-1 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm font-semibold border-0 cursor-pointer">
+                Bulanan
+              </button>
+              <button type="button" id="cal-view-week" onclick="set_calendar_view('week')"
+                      class="px-3 py-1 rounded-full bg-transparent text-on-surface-variant font-label-sm text-label-sm border-0 cursor-pointer">
+                Mingguan
+              </button>
+            </div>
+
+            <select id="calendar-status-filter" onchange="load_calendar_posts()" aria-label="Filter status"
+                    class="px-3 py-1.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant/60">
+              <option value="all">Semua Status</option>
+              <option value="scheduled">Terjadwal</option>
+              <option value="published">Dipublikasikan</option>
+              <option value="failed">Gagal</option>
+              <option value="cancelled">Dibatalkan</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Legend & Summary Strip -->
+        <div class="flex items-center justify-between flex-wrap gap-2 mt-space-sm pt-space-xs text-caption font-caption">
+          <div class="flex items-center gap-3 flex-wrap">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block"></span> Terjadwal (<strong id="cal-sum-scheduled">0</strong>)</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block"></span> Dipublikasikan (<strong id="cal-sum-published">0</strong>)</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-red-600 inline-block"></span> Gagal (<strong id="cal-sum-failed">0</strong>)</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-stone-400 inline-block"></span> Dibatalkan (<strong id="cal-sum-cancelled">0</strong>)</span>
+          </div>
+          <span id="calendar-tz-active" class="text-on-surface-variant">TZ: {{ user_timezone | e }}</span>
+        </div>
+      </section>
+
+      <!-- Calendar Error Banner -->
+      <div id="calendar-error-banner" class="hidden mb-space-md px-4 py-2.5 rounded-xl bg-error-container text-on-error-container font-label-sm text-label-sm"></div>
+
+      <!-- Calendar Grid Container -->
+      <section class="bg-surface-container-lowest rounded-2xl p-space-md shadow-sm border border-outline-variant/25">
+        <div id="calendar-loading" class="hidden text-center py-8 text-on-surface-variant font-body-sm">
+          <i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat kalender…
+        </div>
+        <div id="calendar-grid-container"></div>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<!-- ===== MODAL DETAIL ITEM KALENDER ===== -->
+<div id="calendar-detail-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+  <div class="bg-surface-container-lowest rounded-2xl w-full max-w-md p-space-lg shadow-xl border border-outline-variant/40">
+    <div class="flex items-center justify-between mb-space-sm">
+      <span id="cal-detail-badge" class="px-2.5 py-0.5 rounded-full text-caption font-semibold"></span>
+      <button type="button" onclick="$('#calendar-detail-modal').addClass('hidden')" class="p-1 rounded-full hover:bg-surface-container text-on-surface-variant border-0 bg-transparent cursor-pointer">
+        <span class="material-symbols-outlined text-[20px]">close</span>
+      </button>
+    </div>
+    <p id="cal-detail-time" class="font-caption text-caption text-on-surface-variant mb-space-sm m-0"></p>
+    <p id="cal-detail-content" class="font-body-md text-body-md text-on-surface whitespace-pre-wrap break-words mb-space-sm"></p>
+    <div id="cal-detail-images" class="grid grid-cols-2 gap-2 mb-space-sm"></div>
+    <div id="cal-detail-error" class="hidden mb-space-sm p-2.5 rounded-lg bg-error-container text-on-error-container font-caption text-caption"></div>
+    <div id="cal-detail-actions" class="flex items-center justify-end gap-2 flex-wrap pt-space-sm border-t border-surface-container-high"></div>
+  </div>
+</div>
+
+<!-- ===== REUSED EDIT & RESCHEDULE MODAL ===== -->
+<div id="edit-schedule-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+  <div class="bg-surface-container-lowest rounded-2xl w-full max-w-lg p-space-lg shadow-xl border border-outline-variant/40 max-h-[90vh] overflow-y-auto">
+    <div class="flex items-center justify-between mb-space-md">
+      <h2 class="font-headline-sm text-headline-sm font-bold text-primary m-0">Edit &amp; Jadwal Ulang</h2>
+      <button type="button" onclick="close_edit_schedule_modal()" class="p-1.5 rounded-full hover:bg-surface-container text-on-surface-variant border-0 bg-transparent cursor-pointer">
+        <span class="material-symbols-outlined text-[20px]">close</span>
+      </button>
+    </div>
+    <input type="hidden" id="edit-schedule-post-id" value=""/>
+    <div id="edit-schedule-error" class="hidden mb-space-sm px-3 py-2 rounded-lg bg-error-container text-on-error-container font-label-sm text-label-sm"></div>
+    <div class="flex flex-col gap-space-sm">
+      <div>
+        <label for="edit-schedule-content" class="block font-label-sm text-label-sm text-on-surface-variant mb-1">Isi Postingan</label>
+        <textarea id="edit-schedule-content" rows="4" maxlength="5000"
+                  class="w-full bg-surface-container-low rounded-xl p-3 font-body-md text-body-md text-on-surface border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container resize-y"></textarea>
+      </div>
+      <div>
+        <label for="edit-schedule-datetime" class="block font-label-sm text-label-sm text-on-surface-variant mb-1">
+          Waktu Publikasi (<span id="edit-schedule-tz-badge">UTC</span>)
+        </label>
+        <input type="datetime-local" id="edit-schedule-datetime"
+               class="w-full bg-surface-container-low rounded-xl px-3 py-2 font-body-sm text-body-sm text-on-surface border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container"/>
+      </div>
+      <div>
+        <label for="edit-schedule-privacy" class="block font-label-sm text-label-sm text-on-surface-variant mb-1">Privasi Postingan</label>
+        <select id="edit-schedule-privacy" class="w-full bg-surface-container-low rounded-xl px-3 py-2 font-body-sm text-body-sm text-on-surface border border-outline-variant/60">
+          <option value="public">Publik</option>
+          <option value="followers">Hanya Pengikut (Followers)</option>
+          <option value="private">Hanya Saya (Private)</option>
+        </select>
+      </div>
+      <div>
+        <div class="flex items-center justify-between mb-1">
+          <span class="font-label-sm text-label-sm text-on-surface-variant">Media Gambar (Maks. 4)</span>
+          <button type="button" onclick="$('#edit-schedule-file-input').click()" class="px-2.5 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-caption text-caption border-0 cursor-pointer">
+            + Tambah Gambar
+          </button>
+          <input type="file" id="edit-schedule-file-input" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple class="hidden"/>
+        </div>
+        <div id="edit-schedule-images-list" class="grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
+      </div>
+    </div>
+    <div class="flex items-center justify-end gap-2 mt-space-lg pt-space-sm border-t border-surface-container-high">
+      <button type="button" onclick="close_edit_schedule_modal()" class="px-4 py-2 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Batal</button>
+      <button type="button" id="edit-schedule-save-btn" onclick="submit_edit_schedule_modal()" class="px-5 py-2 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md border-0 cursor-pointer shadow-sm">Simpan Perubahan</button>
+    </div>
+  </div>
+</div>
+
+<script src="{{ url_for('static', filename='myjs.js') }}"></script>
+<script>
+  $(document).ready(function () {
+    window.isContentCalendarPage = true;
+    window.sweeterUserTimezone = "{{ user_timezone | e }}";
+    init_content_calendar_page();
+  });
+</script>
+
+</body>
+</html>
