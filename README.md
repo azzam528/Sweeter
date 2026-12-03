@@ -45,6 +45,23 @@ The application is built with Python Flask, MongoDB, and a lightweight frontend 
 - Database indexes for frequently queried comment data.
 - Batch aggregation for comment counting in the post feed.
 
+### Scheduled Posts & Publication Worker
+Sweeter supports scheduling posts (including rich media, drafts, communities, privacy settings, and polls) and viewing schedules in `/scheduled-posts` and `/content-calendar`.
+
+Because web deployments may run multiple Gunicorn/Flask workers, scheduled post publication is executed by a dedicated standalone CLI worker (`scheduled_worker.py`) outside the Flask process using atomic MongoDB `find_one_and_update` claims and stale-lease crash recovery.
+
+- **Single pass (recommended for cron every minute):**
+  ```bash
+  python scheduled_worker.py --once
+  ```
+- **Continuous dedicated worker process (development / systemd / supervisor / Procfile):**
+  ```bash
+  python scheduled_worker.py --loop --interval 15
+  ```
+- Optional environment variables:
+  - `SCHEDULED_WORKER_STALE_SECONDS` (default: `300`) — seconds before an unfinished `publishing` claim is recovered.
+  - `SCHEDULED_WORKER_MAX_ATTEMPTS` (default: `3`) — maximum retry attempts for crashed claims.
+
 ## Tech Stack
 
 | Category | Technology |

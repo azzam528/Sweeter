@@ -198,6 +198,16 @@
             <span class="material-symbols-outlined text-[22px]">analytics</span>
             <span class="font-label-md text-label-md">Analytics</span>
           </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/scheduled-posts">
+            <span class="material-symbols-outlined text-[22px]">schedule_send</span>
+            <span class="font-label-md text-label-md">Scheduled</span>
+          </a>
+          <a class="flex items-center gap-space-md px-space-md py-space-sm rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all no-underline"
+            href="/content-calendar">
+            <span class="material-symbols-outlined text-[22px]">calendar_month</span>
+            <span class="font-label-md text-label-md">Calendar</span>
+          </a>
           <a aria-current="page"
             class="flex items-center gap-space-md px-space-md py-space-sm rounded-full transition-all {% if status %}bg-secondary-container text-on-secondary-container font-semibold{% else %}text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface{% endif %} no-underline"
             href="/user/{{ (current_user.username if current_user else user_info.username) | e }}">

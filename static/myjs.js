@@ -3773,6 +3773,7 @@ function init_rich_post_composer() {
   const urlParams = new URLSearchParams(window.location.search);
   const draftIdParam = urlParams.get('draft_id');
   const newDraftParam = urlParams.get('new_draft');
+  const openScheduleParam = urlParams.get('open_schedule');
 
   if (newDraftParam === '1') {
     reset_composer_draft_mode();
@@ -3791,6 +3792,10 @@ function init_rich_post_composer() {
         }
       }
     } catch (e) { }
+  }
+
+  if (openScheduleParam === '1') {
+    toggle_composer_schedule_mode(true);
   }
 
   $(window).on('beforeunload', function (e) {
@@ -3897,6 +3902,11 @@ function render_draft_card(draft) {
            class="px-space-md py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm transition-colors no-underline flex items-center gap-1">
           <span class="material-symbols-outlined text-[16px]">edit</span>
           <span>Lanjutkan Mengedit</span>
+        </a>
+        <a href="/?draft_id=${encodeURIComponent(draft._id)}&open_schedule=1"
+           class="px-space-md py-1.5 rounded-full bg-secondary-container hover:bg-primary-fixed text-on-secondary-container font-label-sm text-label-sm transition-colors no-underline flex items-center gap-1">
+          <span class="material-symbols-outlined text-[16px]">schedule_send</span>
+          <span>Jadwalkan</span>
         </a>
         <button type="button"
                 onclick="delete_draft_item('${id}')"
@@ -6291,4 +6301,810 @@ function refresh_poll_results(postId) {
       }
     }
   });
+}
+
+// ==========================================
+// SCHEDULED POSTS & CONTENT CALENDAR CONTROLLERS
+// ==========================================
+
+window.composerScheduleMode = false;
+window.scheduledPostsState = {
+  status: 'scheduled',
+  page: 1,
+  hasMore: false,
+  loading: false,
+  cache: {},
+};
+window.editScheduleState = {
+  postId: '',
+  existingImages: [],
+  newFiles: [],
+};
+window.calendarState = {
+  view: 'month',
+  cursorDate: new Date(),
+  timezone: 'UTC',
+  cache: {},
+};
+
+function get_browser_timezone_info() {
+  let tzName = 'UTC';
+  try {
+    tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch (e) { }
+  const offsetMinutes = -new Date().getTimezoneOffset();
+  return { tzName, offsetMinutes };
+}
+
+function _to_local_datetime_input_val(dateObj) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}T${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}`;
+}
+
+function toggle_composer_schedule_mode(forceState) {
+  const nextState = typeof forceState === 'boolean' ? forceState : !window.composerScheduleMode;
+  window.composerScheduleMode = nextState;
+
+  const $panel = $('#post-schedule-panel');
+  const $btn = $('#post-schedule-toggle-btn');
+  if (!$panel.length) return;
+
+  if (nextState) {
+    $panel.removeClass('hidden');
+    $btn.addClass('bg-secondary-container text-primary font-semibold');
+    const tzInfo = get_browser_timezone_info();
+    $('#post-schedule-tz-label').text(tzInfo.tzName);
+    const nowPlus5m = new Date(Date.now() + 5 * 60000);
+    const defaultDt = new Date(Date.now() + 60 * 60000);
+    defaultDt.setSeconds(0, 0);
+    const $input = $('#post-schedule-datetime');
+    $input.attr('min', _to_local_datetime_input_val(nowPlus5m));
+    if (!$input.val()) {
+      $input.val(_to_local_datetime_input_val(defaultDt));
+    }
+    update_composer_schedule_preview();
+  } else {
+    $panel.addClass('hidden');
+    $btn.removeClass('bg-secondary-container text-primary font-semibold');
+  }
+}
+
+function update_composer_schedule_preview() {
+  const raw = ($('#post-schedule-datetime').val() || '').trim();
+  const $preview = $('#post-schedule-preview-text');
+  if (!$preview.length) return;
+  if (!raw) {
+    $preview.text('Pilih tanggal dan jam di masa depan untuk menjadwalkan postingan ini.').removeClass('text-error').addClass('text-on-surface-variant');
+    return;
+  }
+  const dt = new Date(raw);
+  if (isNaN(dt.getTime()) || dt.getTime() <= Date.now()) {
+    $preview.text('Waktu jadwal harus berada di masa depan.').removeClass('text-on-surface-variant').addClass('text-error');
+    return;
+  }
+  const tzInfo = get_browser_timezone_info();
+  $preview.text(`Akan dipublikasikan pada ${dt.toLocaleString('id-ID', { dateStyle: 'full', timeStyle: 'short' })} (${tzInfo.tzName}).`)
+    .removeClass('text-error').addClass('text-on-surface-variant');
+}
+
+function submit_scheduled_post() {
+  hide_composer_error();
+  $('#post-composer-schedule-success').addClass('hidden');
+  if (window.draftState && window.draftState.timer) {
+    clearTimeout(window.draftState.timer);
+    window.draftState.timer = null;
+  }
+
+  const content = ($('#post-textarea').val() || '').trim();
+  const totalImages = (window.composerExistingImages || []).length + (window.composerImages || []).length;
+  const rawDt = ($('#post-schedule-datetime').val() || '').trim();
+
+  if (!rawDt) {
+    show_composer_error('Pilih tanggal dan waktu publikasi terlebih dahulu.');
+    $('#post-schedule-datetime').focus();
+    return;
+  }
+  const parsedDt = new Date(rawDt);
+  if (isNaN(parsedDt.getTime()) || parsedDt.getTime() <= Date.now()) {
+    show_composer_error('Waktu jadwal publikasi harus berada di masa depan.');
+    $('#post-schedule-datetime').focus();
+    return;
+  }
+
+  if (!window.composerPollMode && !content && totalImages === 0) {
+    show_composer_error('Isi postingan atau minimal satu gambar wajib diisi.');
+    $('#post-textarea').focus();
+    return;
+  }
+  if (content.length > 5000) {
+    show_composer_error('Panjang postingan maksimal 5.000 karakter.');
+    return;
+  }
+  if (totalImages > COMPOSER_MAX_IMAGES) {
+    show_composer_error(`Maksimal ${COMPOSER_MAX_IMAGES} gambar per postingan.`);
+    return;
+  }
+
+  const tzInfo = get_browser_timezone_info();
+  const fd = new FormData();
+  fd.append('scheduled_at', parsedDt.toISOString());
+  fd.append('timezone', tzInfo.tzName);
+  fd.append('tz_offset', String(tzInfo.offsetMinutes));
+  fd.append('comment_give', content);
+
+  const selectedCommunityId = ($('#post-community-select').val() || '').trim();
+  if (selectedCommunityId) {
+    fd.append('community_id', selectedCommunityId);
+  }
+  if (window.draftState && window.draftState.draftId) {
+    fd.append('draft_id', window.draftState.draftId);
+    fd.append('keep_images', JSON.stringify((window.composerExistingImages || []).map(img => img.filename)));
+  }
+
+  if (window.composerPollMode) {
+    const options = [];
+    $('#poll-options-inputs .poll-option-input').each(function () {
+      const val = ($(this).val() || '').trim();
+      if (val) options.push(val);
+    });
+    fd.append('post_type', 'poll');
+    fd.append('question', content);
+    fd.append('options', JSON.stringify(options));
+    fd.append('duration', $('#poll-duration-select').val() || '24h');
+  }
+
+  (window.composerImages || []).forEach(item => {
+    fd.append('images', item.file);
+  });
+
+  const $btn = $('#post-schedule-confirm-btn');
+  const origHtml = $btn.html();
+  $btn.prop('disabled', true).addClass('opacity-75').html('<i class="fa fa-spinner fa-spin text-[13px]"></i><span>Menyimpan...</span>');
+
+  $.ajax({
+    type: 'POST',
+    url: '/api/posts/schedule',
+    data: fd,
+    contentType: false,
+    processData: false,
+    success: function (res) {
+      if (res.result === 'success') {
+        reset_composer_draft_mode();
+        if (window.composerPollMode) toggle_composer_poll_mode(false);
+        toggle_composer_schedule_mode(false);
+        $('#post-schedule-datetime').val('');
+        fetch_drafts_count();
+        const localStr = res.post && res.post.scheduled_local ? `${res.post.scheduled_local.local_datetime} (${res.post.scheduled_local.timezone})` : parsedDt.toLocaleString('id-ID');
+        $('#post-composer-schedule-success-text').text(`Terjadwal untuk ${localStr}.`);
+        $('#post-composer-schedule-success').removeClass('hidden');
+      } else {
+        show_composer_error(res.msg || 'Gagal menjadwalkan postingan.');
+      }
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal menjadwalkan postingan.';
+      show_composer_error(msg);
+    },
+    complete: function () {
+      $btn.prop('disabled', false).removeClass('opacity-75').html(origHtml);
+    }
+  });
+}
+
+function _scheduled_status_badge_html(status) {
+  if (status === 'scheduled') {
+    return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 font-label-sm text-label-sm font-semibold"><span class="material-symbols-outlined text-[14px]">schedule</span>Terjadwal</span>`;
+  }
+  if (status === 'published') {
+    return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-label-sm text-label-sm font-semibold"><span class="material-symbols-outlined text-[14px]">check_circle</span>Dipublikasikan</span>`;
+  }
+  if (status === 'failed') {
+    return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-error-container text-on-error-container font-label-sm text-label-sm font-semibold"><span class="material-symbols-outlined text-[14px]">error</span>Gagal</span>`;
+  }
+  if (status === 'cancelled') {
+    return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-surface-container text-on-surface-variant font-label-sm text-label-sm font-semibold"><span class="material-symbols-outlined text-[14px]">cancel</span>Dibatalkan</span>`;
+  }
+  return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-label-sm text-label-sm font-semibold">${escapeHtml(status)}</span>`;
+}
+
+function init_scheduled_posts_page() {
+  const tzInfo = get_browser_timezone_info();
+  if (!window.sweeterUserTimezone || window.sweeterUserTimezone === 'UTC') {
+    window.sweeterUserTimezone = tzInfo.tzName;
+  }
+  $('#scheduled-tz-display').text(window.sweeterUserTimezone);
+
+  const $fileInput = $('#edit-schedule-file-input');
+  if ($fileInput.length) {
+    $fileInput.on('change', function () {
+      const files = Array.from(this.files || []);
+      this.value = '';
+      for (const f of files) {
+        if (window.editScheduleState.existingImages.length + window.editScheduleState.newFiles.length >= COMPOSER_MAX_IMAGES) {
+          break;
+        }
+        window.editScheduleState.newFiles.push(f);
+      }
+      render_edit_schedule_images();
+    });
+  }
+
+  load_scheduled_posts(1, false);
+}
+
+function switch_scheduled_status_tab(status) {
+  window.scheduledPostsState.status = status || 'scheduled';
+  window.scheduledPostsState.page = 1;
+  $('.sched-status-tab').each(function () {
+    const active = $(this).attr('data-status') === window.scheduledPostsState.status;
+    $(this)
+      .toggleClass('bg-secondary-container text-on-secondary-container font-semibold', active)
+      .toggleClass('bg-surface-container text-on-surface-variant', !active);
+  });
+  load_scheduled_posts(1, false);
+}
+
+function load_scheduled_posts(page = 1, append = false) {
+  if (window.scheduledPostsState.loading) return;
+  window.scheduledPostsState.loading = true;
+  $('#scheduled-error-banner').addClass('hidden');
+
+  const tzInfo = get_browser_timezone_info();
+  const tzParam = window.sweeterUserTimezone || tzInfo.tzName;
+  const st = window.scheduledPostsState.status || 'scheduled';
+
+  if (!append) {
+    $('#scheduled-load-more-container').addClass('hidden');
+    $('#scheduled-posts-box').html(`
+      <div class="text-center text-on-surface-variant py-8 font-body-sm">
+        <i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat antrean terjadwal…
+      </div>
+    `);
+  }
+
+  $.ajax({
+    type: 'GET',
+    url: `/api/posts/scheduled?status=${encodeURIComponent(st)}&page=${page}&limit=20&tz=${encodeURIComponent(tzParam)}&tz_offset=${tzInfo.offsetMinutes}`,
+    success: function (res) {
+      if (res.result !== 'success') {
+        $('#scheduled-error-text').text(res.msg || 'Gagal memuat jadwal postingan.');
+        $('#scheduled-error-banner').removeClass('hidden');
+        return;
+      }
+      const posts = res.posts || [];
+      window.scheduledPostsState.page = res.page || 1;
+      window.scheduledPostsState.hasMore = Boolean(res.has_more);
+
+      if (res.counts) {
+        $('#sched-cnt-scheduled').text(res.counts.scheduled || 0);
+        $('#sched-cnt-failed').text(res.counts.failed || 0);
+        $('#sched-cnt-cancelled').text(res.counts.cancelled || 0);
+        const $badge = $('#scheduled-count-badge');
+        if ($badge.length) {
+          $badge.text(res.counts.scheduled || 0).toggleClass('hidden', !(res.counts.scheduled > 0));
+        }
+      }
+
+      if (!append) $('#scheduled-posts-box').empty();
+      if (!posts.length && !append) {
+        $('#scheduled-posts-box').html(`
+          <div class="bg-surface-container-lowest rounded-2xl p-8 text-center shadow-sm border border-outline-variant/25">
+            <span class="material-symbols-outlined text-[42px] text-outline mb-2 block">event_busy</span>
+            <h3 class="font-headline-sm text-headline-sm text-on-surface mb-1">Belum ada postingan pada kategori ini</h3>
+            <p class="font-body-sm text-body-sm text-on-surface-variant mb-4">Buat postingan baru dan pilih ikon jam untuk menjadwalkan publikasi otomatis.</p>
+            <a href="/?open_schedule=1" class="inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-primary-container text-on-primary font-label-md text-label-md no-underline">
+              <span class="material-symbols-outlined text-[18px]">schedule_send</span>
+              <span>Jadwalkan Postingan</span>
+            </a>
+          </div>
+        `);
+        $('#scheduled-load-more-container').addClass('hidden');
+        return;
+      }
+
+      posts.forEach(p => {
+        window.scheduledPostsState.cache[p._id] = p;
+        $('#scheduled-posts-box').append(render_scheduled_post_card(p));
+      });
+
+      $('#scheduled-load-more-container').toggleClass('hidden', !window.scheduledPostsState.hasMore);
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal memuat postingan terjadwal.';
+      $('#scheduled-error-text').text(msg);
+      $('#scheduled-error-banner').removeClass('hidden');
+    },
+    complete: function () {
+      window.scheduledPostsState.loading = false;
+    }
+  });
+}
+
+function load_more_scheduled_posts() {
+  if (!window.scheduledPostsState.hasMore || window.scheduledPostsState.loading) return;
+  load_scheduled_posts((window.scheduledPostsState.page || 1) + 1, true);
+}
+
+function render_scheduled_post_card(p) {
+  const id = escapeHtml(p._id);
+  const statusBadge = _scheduled_status_badge_html(p.publication_status);
+  const localLabel = p.scheduled_local && p.scheduled_local.local_datetime
+    ? `${p.scheduled_local.local_datetime} (${p.scheduled_local.timezone})`
+    : (p.scheduled_at || '-');
+  const contentHtml = p.comment
+    ? `<p class="font-body-md text-body-md text-on-surface mb-space-sm whitespace-pre-wrap break-words">${linkify_hashtags(escapeHtml(p.comment))}</p>`
+    : `<p class="font-body-sm text-body-sm text-on-surface-variant italic mb-space-sm">(Postingan media tanpa teks)</p>`;
+  const imagesHtml = render_post_images_html(p.images || [], `sched-${p._id}`, true);
+  const errHtml = p.last_error
+    ? `<div class="mb-space-sm px-3 py-1.5 rounded-lg bg-error-container text-on-error-container font-caption text-caption">Alasan gagal: ${escapeHtml(p.last_error)}</div>`
+    : '';
+  const commBadge = p.community_name
+    ? `<span class="px-2 py-0.5 rounded-full bg-surface-container text-on-surface-variant font-caption text-caption">Komunitas: ${escapeHtml(p.community_name)}</span>`
+    : '';
+  const pollBadge = p.post_type === 'poll'
+    ? `<span class="px-2 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed font-caption text-caption">Polling (${(p.poll && p.poll.options ? p.poll.options.length : 0)} opsi)</span>`
+    : '';
+  const canReturnDraft = p.post_type !== 'poll' && p.publication_status !== 'published';
+  const canCancel = p.publication_status === 'scheduled' || p.publication_status === 'failed';
+
+  return `
+    <article id="sched-card-${id}" class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm border border-outline-variant/25">
+      <div class="flex items-center justify-between gap-2 flex-wrap mb-space-xs">
+        <div class="flex items-center gap-2 flex-wrap">
+          ${statusBadge}
+          <span class="font-label-sm text-label-sm text-primary font-semibold flex items-center gap-1" title="UTC: ${escapeHtml(p.scheduled_at || '')}">
+            <span class="material-symbols-outlined text-[15px]">event</span>
+            <span>${escapeHtml(localLabel)}</span>
+          </span>
+          ${commBadge}
+          ${pollBadge}
+        </div>
+        <span class="font-caption text-caption text-outline">Privasi: ${escapeHtml(p.privacy || 'public')}</span>
+      </div>
+      ${contentHtml}
+      ${imagesHtml}
+      ${errHtml}
+      <div class="flex items-center justify-end gap-1.5 flex-wrap pt-space-sm mt-space-xs border-t border-surface-container-high/70">
+        <button type="button" onclick="open_edit_schedule_modal('${id}')" class="px-3 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer flex items-center gap-1">
+          <span class="material-symbols-outlined text-[15px]">edit_calendar</span>
+          <span>Edit &amp; Jadwal Ulang</span>
+        </button>
+        ${canReturnDraft ? `
+        <button type="button" onclick="return_scheduled_post_to_draft('${id}')" class="px-3 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer flex items-center gap-1">
+          <span class="material-symbols-outlined text-[15px]">drafts</span>
+          <span>Ke Draft</span>
+        </button>` : ''}
+        ${canCancel ? `
+        <button type="button" onclick="cancel_scheduled_post('${id}')" class="px-3 py-1.5 rounded-full bg-error-container/60 hover:bg-error-container text-on-error-container font-label-sm text-label-sm border-0 cursor-pointer flex items-center gap-1">
+          <span class="material-symbols-outlined text-[15px]">event_busy</span>
+          <span>Batalkan</span>
+        </button>` : ''}
+        <button type="button" onclick="delete_scheduled_post_permanent('${id}')" class="px-3 py-1.5 rounded-full bg-error-container/70 hover:bg-error-container text-on-error-container font-label-sm text-label-sm border-0 cursor-pointer flex items-center gap-1" title="Hapus Permanen">
+          <span class="material-symbols-outlined text-[15px]">delete</span>
+          <span>Hapus</span>
+        </button>
+        <button type="button" id="btn-pub-now-${id}" onclick="publish_scheduled_post_now('${id}')" class="px-3.5 py-1.5 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-sm text-label-sm border-0 cursor-pointer shadow-sm flex items-center gap-1">
+          <span class="material-symbols-outlined text-[15px]">send</span>
+          <span>Publikasikan Sekarang</span>
+        </button>
+      </div>
+    </article>
+  `;
+}
+
+function open_edit_schedule_modal(postId) {
+  const item = window.scheduledPostsState.cache[postId] || window.calendarState.cache[postId];
+  if (!item) return;
+
+  window.editScheduleState.postId = postId;
+  window.editScheduleState.existingImages = Array.isArray(item.images) ? item.images.map(x => ({ ...x })) : [];
+  window.editScheduleState.newFiles = [];
+
+  $('#edit-schedule-post-id').val(postId);
+  $('#edit-schedule-content').val(item.comment || '');
+  $('#edit-schedule-privacy').val(item.privacy || 'public');
+  $('#edit-schedule-error').addClass('hidden').text('');
+
+  const tzInfo = get_browser_timezone_info();
+  $('#edit-schedule-tz-badge').text(tzInfo.tzName);
+  if (item.scheduled_at) {
+    const dt = new Date(item.scheduled_at);
+    if (!isNaN(dt.getTime())) {
+      $('#edit-schedule-datetime').val(_to_local_datetime_input_val(dt));
+    }
+  }
+  render_edit_schedule_images();
+  $('#calendar-detail-modal').addClass('hidden');
+  $('#edit-schedule-modal').removeClass('hidden');
+}
+
+function close_edit_schedule_modal() {
+  $('#edit-schedule-modal').addClass('hidden');
+}
+
+function render_edit_schedule_images() {
+  const $list = $('#edit-schedule-images-list');
+  if (!$list.length) return;
+  $list.empty();
+  window.editScheduleState.existingImages.forEach((img, idx) => {
+    $list.append(`
+      <div class="relative rounded-lg overflow-hidden bg-surface-container h-20">
+        <img src="${escapeHtml(img.url || ('/uploads/posts/' + img.filename))}" class="w-full h-full object-cover"/>
+        <button type="button" onclick="window.editScheduleState.existingImages.splice(${idx}, 1); render_edit_schedule_images();"
+                class="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-white border-0 cursor-pointer flex items-center justify-center text-xs">&times;</button>
+      </div>
+    `);
+  });
+  window.editScheduleState.newFiles.forEach((file, idx) => {
+    const objUrl = URL.createObjectURL(file);
+    $list.append(`
+      <div class="relative rounded-lg overflow-hidden bg-surface-container h-20">
+        <img src="${objUrl}" class="w-full h-full object-cover"/>
+        <button type="button" onclick="window.editScheduleState.newFiles.splice(${idx}, 1); render_edit_schedule_images();"
+                class="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-white border-0 cursor-pointer flex items-center justify-center text-xs">&times;</button>
+      </div>
+    `);
+  });
+}
+
+function submit_edit_schedule_modal() {
+  const postId = $('#edit-schedule-post-id').val();
+  const content = ($('#edit-schedule-content').val() || '').trim();
+  const rawDt = ($('#edit-schedule-datetime').val() || '').trim();
+  const privacy = $('#edit-schedule-privacy').val() || 'public';
+
+  if (!rawDt) {
+    $('#edit-schedule-error').text('Waktu jadwal publikasi wajib diisi.').removeClass('hidden');
+    return;
+  }
+  const dt = new Date(rawDt);
+  if (isNaN(dt.getTime()) || dt.getTime() <= Date.now()) {
+    $('#edit-schedule-error').text('Waktu jadwal baru harus berada di masa depan.').removeClass('hidden');
+    return;
+  }
+
+  const tzInfo = get_browser_timezone_info();
+  const fd = new FormData();
+  fd.append('comment', content);
+  fd.append('scheduled_at', dt.toISOString());
+  fd.append('timezone', tzInfo.tzName);
+  fd.append('tz_offset', String(tzInfo.offsetMinutes));
+  fd.append('privacy', privacy);
+  fd.append('keep_images', JSON.stringify(window.editScheduleState.existingImages.map(i => i.filename)));
+  window.editScheduleState.newFiles.forEach(f => fd.append('images', f));
+
+  const $btn = $('#edit-schedule-save-btn');
+  $btn.prop('disabled', true);
+  $.ajax({
+    type: 'PUT',
+    url: `/api/posts/${encodeURIComponent(postId)}/schedule`,
+    data: fd,
+    contentType: false,
+    processData: false,
+    success: function (res) {
+      if (res.result === 'success') {
+        close_edit_schedule_modal();
+        if (window.isScheduledPostsPage) load_scheduled_posts(1, false);
+        if (window.isContentCalendarPage) load_calendar_posts();
+      } else {
+        $('#edit-schedule-error').text(res.msg || 'Gagal memperbarui jadwal.').removeClass('hidden');
+      }
+    },
+    error: function (xhr) {
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal memperbarui jadwal.';
+      $('#edit-schedule-error').text(msg).removeClass('hidden');
+    },
+    complete: function () {
+      $btn.prop('disabled', false);
+    }
+  });
+}
+
+function publish_scheduled_post_now(postId) {
+  if (!confirm('Publikasikan postingan terjadwal ini sekarang juga?')) return;
+  const $btn = $(`#btn-pub-now-${postId}`);
+  $btn.prop('disabled', true);
+  $.ajax({
+    type: 'POST',
+    url: `/api/posts/${encodeURIComponent(postId)}/publish-now`,
+    success: function (res) {
+      if (res.result === 'success') {
+        $('#calendar-detail-modal').addClass('hidden');
+        if (window.isScheduledPostsPage) load_scheduled_posts(1, false);
+        if (window.isContentCalendarPage) load_calendar_posts();
+      } else {
+        alert(res.msg || 'Gagal memublikasikan postingan.');
+      }
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal memublikasikan postingan.');
+    },
+    complete: function () {
+      $btn.prop('disabled', false);
+    }
+  });
+}
+
+function cancel_scheduled_post(postId) {
+  if (!confirm('Batalkan jadwal publikasi postingan ini? Konten akan disimpan pada tab Dibatalkan.')) return;
+  $.ajax({
+    type: 'DELETE',
+    url: `/api/posts/${encodeURIComponent(postId)}/schedule`,
+    success: function (res) {
+      if (res.result === 'success') {
+        $('#calendar-detail-modal').addClass('hidden');
+        if (window.isScheduledPostsPage) load_scheduled_posts(1, false);
+        if (window.isContentCalendarPage) load_calendar_posts();
+      }
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal membatalkan jadwal.');
+    }
+  });
+}
+
+function return_scheduled_post_to_draft(postId) {
+  $.ajax({
+    type: 'POST',
+    url: `/api/posts/${encodeURIComponent(postId)}/return-to-draft`,
+    success: function (res) {
+      if (res.result === 'success') {
+        $('#calendar-detail-modal').addClass('hidden');
+        fetch_drafts_count();
+        if (window.isScheduledPostsPage) load_scheduled_posts(1, false);
+        if (window.isContentCalendarPage) load_calendar_posts();
+      }
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal mengembalikan ke draft.');
+    }
+  });
+}
+
+function delete_scheduled_post_permanent(postId) {
+  if (!confirm('Hapus postingan terjadwal ini secara permanen?')) return;
+  $.ajax({
+    type: 'POST',
+    url: `/api/posts/${encodeURIComponent(postId)}/delete`,
+    success: function (res) {
+      if (res.result === 'success') {
+        $('#calendar-detail-modal').addClass('hidden');
+        if (window.isScheduledPostsPage) load_scheduled_posts(1, false);
+        if (window.isContentCalendarPage) load_calendar_posts();
+      }
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal menghapus postingan.');
+    }
+  });
+}
+
+// --- Content Calendar Functions ---
+
+function init_content_calendar_page() {
+  const tzInfo = get_browser_timezone_info();
+  let initialTz = window.sweeterUserTimezone || tzInfo.tzName || 'UTC';
+  const $sel = $('#calendar-tz-select');
+  if ($sel.length) {
+    if (!$sel.find(`option[value="${initialTz}"]`).length) {
+      $sel.append(`<option value="${escapeHtml(initialTz)}">${escapeHtml(initialTz)}</option>`);
+    }
+    $sel.val(initialTz);
+  }
+  window.calendarState.timezone = initialTz;
+  $('#calendar-tz-active').text(`TZ: ${initialTz}`);
+  load_calendar_posts();
+}
+
+function change_calendar_timezone(newTz) {
+  window.calendarState.timezone = newTz || 'UTC';
+  $('#calendar-tz-active').text(`TZ: ${window.calendarState.timezone}`);
+  $.ajax({
+    type: 'POST',
+    url: '/api/account/timezone',
+    contentType: 'application/json',
+    data: JSON.stringify({ timezone: window.calendarState.timezone }),
+  });
+  load_calendar_posts();
+}
+
+function set_calendar_view(viewMode) {
+  window.calendarState.view = (viewMode === 'week') ? 'week' : 'month';
+  $('#cal-view-month')
+    .toggleClass('bg-primary-container text-on-primary font-semibold', window.calendarState.view === 'month')
+    .toggleClass('bg-transparent text-on-surface-variant', window.calendarState.view !== 'month');
+  $('#cal-view-week')
+    .toggleClass('bg-primary-container text-on-primary font-semibold', window.calendarState.view === 'week')
+    .toggleClass('bg-transparent text-on-surface-variant', window.calendarState.view !== 'week');
+  load_calendar_posts();
+}
+
+function navigate_calendar(delta) {
+  const cur = new Date(window.calendarState.cursorDate.getTime());
+  if (delta === 0) {
+    window.calendarState.cursorDate = new Date();
+  } else if (window.calendarState.view === 'week') {
+    cur.setDate(cur.getDate() + (delta * 7));
+    window.calendarState.cursorDate = cur;
+  } else {
+    cur.setDate(1);
+    cur.setMonth(cur.getMonth() + delta);
+    window.calendarState.cursorDate = cur;
+  }
+  load_calendar_posts();
+}
+
+function _cal_ymd(dtObj) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${dtObj.getFullYear()}-${pad(dtObj.getMonth() + 1)}-${pad(dtObj.getDate())}`;
+}
+
+function load_calendar_posts() {
+  $('#calendar-loading').removeClass('hidden');
+  $('#calendar-error-banner').addClass('hidden');
+
+  const d = window.calendarState.cursorDate;
+  const statusFilter = $('#calendar-status-filter').val() || 'all';
+  const tz = window.calendarState.timezone || 'UTC';
+  let queryUrl = '';
+
+  if (window.calendarState.view === 'week') {
+    const day = d.getDay();
+    const diffToMon = (day === 0 ? -6 : 1 - day);
+    const mon = new Date(d.getFullYear(), d.getMonth(), d.getDate() + diffToMon);
+    const sun = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6);
+    $('#calendar-period-title').text(`${_cal_ymd(mon)} – ${_cal_ymd(sun)}`);
+    queryUrl = `/api/calendar/posts?week_start=${encodeURIComponent(_cal_ymd(mon))}&status=${encodeURIComponent(statusFilter)}&tz=${encodeURIComponent(tz)}`;
+  } else {
+    const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    $('#calendar-period-title').text(d.toLocaleDateString('id-ID', { month: 'long', year: 'numeric' }));
+    queryUrl = `/api/calendar/posts?month=${encodeURIComponent(ym)}&status=${encodeURIComponent(statusFilter)}&tz=${encodeURIComponent(tz)}`;
+  }
+
+  $.ajax({
+    type: 'GET',
+    url: queryUrl,
+    success: function (res) {
+      if (res.result !== 'success') {
+        $('#calendar-error-banner').text(res.msg || 'Gagal memuat data kalender.').removeClass('hidden');
+        return;
+      }
+      const sum = res.summary || {};
+      $('#cal-sum-scheduled').text(sum.scheduled || 0);
+      $('#cal-sum-published').text(sum.published || 0);
+      $('#cal-sum-failed').text(sum.failed || 0);
+      $('#cal-sum-cancelled').text(sum.cancelled || 0);
+      (res.items || []).forEach(it => {
+        window.calendarState.cache[it._id] = it;
+      });
+      render_calendar_grid(res);
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal memuat data kalender.';
+      $('#calendar-error-banner').text(msg).removeClass('hidden');
+    },
+    complete: function () {
+      $('#calendar-loading').addClass('hidden');
+    }
+  });
+}
+
+function _cal_pill_classes(status) {
+  if (status === 'published') return 'bg-emerald-100 text-emerald-900 border-emerald-300';
+  if (status === 'failed') return 'bg-error-container text-on-error-container border-error/40';
+  if (status === 'cancelled') return 'bg-surface-container text-on-surface-variant border-outline-variant line-through';
+  return 'bg-amber-100 text-amber-900 border-amber-300';
+}
+
+function render_calendar_grid(data) {
+  const $grid = $('#calendar-grid-container');
+  if (!$grid.length) return;
+  const byDate = data.by_date || {};
+
+  const startParts = (data.start || '').split('-').map(Number);
+  const endParts = (data.end || '').split('-').map(Number);
+  const startDt = new Date(startParts[0], startParts[1] - 1, startParts[2]);
+  const endDt = new Date(endParts[0], endParts[1] - 1, endParts[2]);
+  const todayStr = _cal_ymd(new Date());
+
+  const dayHeaders = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'];
+  let cellsHtml = '';
+
+  // Pad Monday-based leading blanks in month view
+  const startDow = (startDt.getDay() === 0 ? 7 : startDt.getDay());
+  if (window.calendarState.view === 'month') {
+    for (let b = 1; b < startDow; b++) {
+      cellsHtml += `<div class="hidden md:block min-h-[108px] rounded-xl bg-surface-container-low/40 border border-surface-container/50 p-2"></div>`;
+    }
+  }
+
+  for (let cur = new Date(startDt.getTime()); cur <= endDt; cur.setDate(cur.getDate() + 1)) {
+    const ymd = _cal_ymd(cur);
+    const dayItems = byDate[ymd] || [];
+    const isToday = ymd === todayStr;
+
+    const pillsHtml = dayItems.map(it => {
+      const snip = escapeHtml((it.comment || '(Gambar)').slice(0, 34));
+      return `
+        <button type="button" onclick="open_calendar_item_detail('${escapeHtml(it._id)}')"
+                class="w-full text-left px-2 py-1 rounded-lg border text-[11px] leading-snug cursor-pointer truncate ${_cal_pill_classes(it.publication_status)} hover:opacity-85 transition-opacity">
+          <strong>${escapeHtml(it.local_time || '--:--')}</strong> ${snip}
+        </button>
+      `;
+    }).join('');
+
+    cellsHtml += `
+      <div class="min-h-[96px] md:min-h-[115px] rounded-xl p-2 border ${isToday ? 'border-primary-container bg-primary-fixed/15' : 'border-surface-container-high bg-surface-container-low/40'} flex flex-col gap-1">
+        <div class="flex items-center justify-between">
+          <span class="font-label-sm text-label-sm ${isToday ? 'text-primary font-bold' : 'text-on-surface-variant'}">${cur.getDate()}</span>
+          ${dayItems.length ? `<span class="font-caption text-[10px] text-outline">${dayItems.length}</span>` : ''}
+        </div>
+        <div class="flex flex-col gap-1 overflow-y-auto max-h-[120px]">
+          ${pillsHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  $grid.html(`
+    <div class="hidden md:grid grid-cols-7 gap-2 mb-2 text-center font-label-sm text-label-sm text-on-surface-variant">
+      ${dayHeaders.map(h => `<div>${h}</div>`).join('')}
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-7 gap-2">
+      ${cellsHtml}
+    </div>
+  `);
+}
+
+function open_calendar_item_detail(postId) {
+  const item = window.calendarState.cache[postId];
+  if (!item) return;
+
+  $('#cal-detail-badge').html(_scheduled_status_badge_html(item.publication_status));
+  const timeStr = item.effective_local && item.effective_local.local_datetime
+    ? `${item.effective_local.local_datetime} (${item.effective_local.timezone})`
+    : (item.scheduled_at || item.date || '');
+  $('#cal-detail-time').text(`Waktu: ${timeStr}`);
+  $('#cal-detail-content').text(item.comment || '(Postingan gambar tanpa teks)');
+
+  const $imgs = $('#cal-detail-images').empty();
+  (item.images || []).forEach(img => {
+    $imgs.append(`<img src="${escapeHtml(img.url || ('/uploads/posts/' + img.filename))}" class="w-full h-24 object-cover rounded-lg"/>`);
+  });
+
+  if (item.last_error) {
+    $('#cal-detail-error').text(`Gagal: ${item.last_error}`).removeClass('hidden');
+  } else {
+    $('#cal-detail-error').addClass('hidden').text('');
+  }
+
+  const $act = $('#cal-detail-actions').empty();
+  const eid = escapeHtml(item._id);
+  if (item.publication_status === 'published') {
+    $act.append(`<a href="/analytics/posts/${eid}" class="px-3.5 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm no-underline">Lihat Analitik</a>`);
+    $act.append(`<a href="/post/${eid}" class="px-4 py-1.5 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-sm text-label-sm no-underline">Lihat Postingan</a>`);
+  } else {
+    $act.append(`<button type="button" onclick="open_edit_schedule_modal('${eid}')" class="px-3 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Edit &amp; Reschedule</button>`);
+    if (item.post_type !== 'poll') {
+      $act.append(`<button type="button" onclick="return_scheduled_post_to_draft('${eid}')" class="px-3 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Ke Draft</button>`);
+    }
+    if (item.publication_status === 'scheduled' || item.publication_status === 'failed') {
+      $act.append(`<button type="button" onclick="cancel_scheduled_post('${eid}')" class="px-3 py-1.5 rounded-full bg-error-container/70 text-on-error-container font-label-sm text-label-sm border-0 cursor-pointer">Batalkan</button>`);
+    }
+    $act.append(`<button type="button" onclick="publish_scheduled_post_now('${eid}')" class="px-4 py-1.5 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-sm text-label-sm border-0 cursor-pointer">Publikasikan Sekarang</button>`);
+  }
+
+  $('#calendar-detail-modal').removeClass('hidden');
 }
