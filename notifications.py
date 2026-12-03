@@ -164,6 +164,27 @@ def create_notification(
         if existing:
             return str(existing['_id'])
 
+    # 9. Deduplikasi Scheduled Published: maksimal 1 notifikasi publikasi terjadwal per post
+    elif notif_type == 'scheduled_published' and post_id:
+        existing = db.notifications.find_one({
+            'recipient': recipient,
+            'type': 'scheduled_published',
+            'post_id': post_id
+        })
+        if existing:
+            return str(existing['_id'])
+
+    # 10. Deduplikasi Mention: maksimal 1 notifikasi mention dari actor pada post yang sama
+    elif notif_type == 'mention' and post_id:
+        existing = db.notifications.find_one({
+            'recipient': recipient,
+            'actor': actor,
+            'type': 'mention',
+            'post_id': post_id
+        })
+        if existing:
+            return str(existing['_id'])
+
     # Generate pesan default jika tidak disertakan
     if not message:
         if notif_type == 'follow':
@@ -203,6 +224,10 @@ def create_notification(
             message = "memberikan suara pada polling Anda."
         elif notif_type == 'poll_closed':
             message = "Polling Anda telah berakhir."
+        elif notif_type == 'scheduled_published':
+            message = "Postingan terjadwal Anda telah dipublikasikan."
+        elif notif_type == 'mention':
+            message = "menyebut Anda dalam sebuah postingan."
         else:
             message = "berinteraksi dengan akun Anda."
 
@@ -297,7 +322,10 @@ def get_user_notifications(username: str, cursor: str = None, limit: int = 20):
                 img_count = len(post_doc.get('images') or [])
                 post_snippet = f"[{img_count} Gambar]"
 
-        default_actor_name = 'Sweeter Polls' if n.get('actor') == 'system' else n.get('actor')
+        default_actor_name = (
+            'Sweeter Scheduler' if n.get('type') == 'scheduled_published'
+            else ('Sweeter Polls' if n.get('actor') == 'system' else n.get('actor'))
+        )
 
         enriched_notifs.append({
             '_id': nid,

@@ -5,6 +5,7 @@ import sys
 import json
 import shutil
 import tempfile
+import threading
 import argparse
 from datetime import datetime, timedelta, timezone
 
@@ -152,6 +153,7 @@ class _MockCursor:
 class _MockCollection:
     def __init__(self):
         self.docs = []
+        self._lock = threading.Lock()
 
     def create_index(self, *args, **kwargs):
         return "mock_index"
@@ -196,6 +198,9 @@ class _MockCollection:
     def _apply_update(self, d, update, is_insert=False):
         if "$set" in update:
             d.update(update["$set"])
+        if "$inc" in update:
+            for field, inc_val in update["$inc"].items():
+                d[field] = (d.get(field) or 0) + inc_val
         if is_insert and "$setOnInsert" in update:
             d.update(update["$setOnInsert"])
         if "$addToSet" in update:
@@ -205,17 +210,38 @@ class _MockCollection:
                     arr.append(val)
 
     def update_one(self, filt, update, upsert=False):
-        for d in self.docs:
-            if _match_filter(d, filt):
-                self._apply_update(d, update, is_insert=False)
+        with self._lock:
+            for d in self.docs:
+                if _match_filter(d, filt):
+                    self._apply_update(d, update, is_insert=False)
+                    return _UpdateResult(1)
+            if upsert:
+                new_doc = {k: v for k, v in (filt or {}).items() if not str(k).startswith("$") and not isinstance(v, dict)}
+                new_doc.setdefault("_id", ObjectId())
+                self._apply_update(new_doc, update, is_insert=True)
+                self.docs.append(new_doc)
                 return _UpdateResult(1)
-        if upsert:
-            new_doc = {k: v for k, v in (filt or {}).items() if not str(k).startswith("$") and not isinstance(v, dict)}
-            new_doc.setdefault("_id", ObjectId())
-            self._apply_update(new_doc, update, is_insert=True)
-            self.docs.append(new_doc)
-            return _UpdateResult(1)
-        return _UpdateResult(0)
+            return _UpdateResult(0)
+
+    def find_one_and_update(self, filt, update, sort=None, return_document=False, upsert=False):
+        with self._lock:
+            candidates = [d for d in self.docs if _match_filter(d, filt)]
+            if candidates and sort:
+                specs = [(sort, 1)] if isinstance(sort, str) else list(sort)
+                for field, direction in reversed(specs):
+                    candidates.sort(key=lambda x: str(x.get(field, "")), reverse=(direction == -1))
+            if candidates:
+                target = candidates[0]
+                before_copy = dict(target)
+                self._apply_update(target, update, is_insert=False)
+                return dict(target) if bool(return_document) else before_copy
+            if upsert:
+                new_doc = {k: v for k, v in (filt or {}).items() if not str(k).startswith("$") and not isinstance(v, dict)}
+                new_doc.setdefault("_id", ObjectId())
+                self._apply_update(new_doc, update, is_insert=True)
+                self.docs.append(new_doc)
+                return dict(new_doc) if bool(return_document) else None
+            return None
 
     def update_many(self, filt, update):
         cnt = 0

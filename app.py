@@ -66,6 +66,20 @@ from notifications import (
     cleanup_notifications_for_comment,
     cleanup_poll_vote_notification,
 )
+from scheduled_worker import (
+    PUBLISHED_POST_FILTER,
+    VALID_PUBLICATION_STATUSES,
+    is_post_published,
+    utc_iso as _sw_utc_iso,
+    parse_iso_dt_utc as _sw_parse_iso_dt,
+    parse_scheduled_at_utc as _sw_parse_scheduled_at_utc,
+    resolve_timezone as _sw_resolve_timezone,
+    format_in_timezone as _sw_format_in_timezone,
+    get_local_range_utc_bounds as _sw_get_local_range_utc_bounds,
+    dispatch_post_publication_notifications as _sw_dispatch_notifications,
+    publish_scheduled_post_immediately as _sw_publish_now,
+    run_worker_once as _sw_run_worker_once,
+)
 
 load_dotenv()
 
@@ -268,7 +282,9 @@ def user(username):
         show_follow_counts = bool(user_info.get('show_follow_counts', True))
         show_bio = bool(user_info.get('show_bio', True))
 
-        post_count = 0 if (is_blocked_by_me or is_blocking_me or is_deactivated) else db.posts.count_documents({'username': username})
+        post_count = 0 if (is_blocked_by_me or is_blocking_me or is_deactivated) else db.posts.count_documents({
+            '$and': [{'username': username}, PUBLISHED_POST_FILTER]
+        })
         follower_count = db.follows.count_documents({'following': username})
         following_count = db.follows.count_documents({'follower': username})
         return render_template(
@@ -720,6 +736,7 @@ def _get_user_joined_community_ids(username: str) -> list:
 def _user_can_access_post(post_doc: dict, current_username: str = None) -> bool:
     """
     Memastikan postingan dapat diakses oleh current_username:
+    0. Postingan harus berstatus dipublikasikan (scheduled/failed/cancelled/draft tidak terbuka di endpoint publik).
     1. Pemilik postingan (author) selalu berhak mengakses postingannya sendiri.
     2. Postingan dari akun yang memiliki relasi block (diblokir atau memblokir) tidak dapat diakses.
     3. Postingan dari akun yang dinonaktifkan (deactivated) tidak dapat diakses.
@@ -730,7 +747,7 @@ def _user_can_access_post(post_doc: dict, current_username: str = None) -> bool:
     5. Account privacy: jika akun author adalah akun privat, hanya author dan follower yang disetujui.
     6. Community privacy: jika post berada dalam komunitas private, hanya anggota komunitas yang dapat mengakses.
     """
-    if not post_doc:
+    if not post_doc or not is_post_published(post_doc):
         return False
 
     post_author = post_doc.get("username")
@@ -1033,7 +1050,7 @@ def _create_published_post(
         raise ValueError(f'Maksimal {MAX_POST_IMAGES_COUNT} gambar dalam satu postingan.')
 
     privacy_clean = privacy if privacy in ('public', 'followers', 'private') else 'public'
-    final_date = date_str or datetime.now(timezone.utc).isoformat()
+    final_date = date_str or _sw_utc_iso()
     tags = extract_hashtags(comment_clean)
     doc = {
         'username': user_info.get('username'),
@@ -1041,6 +1058,10 @@ def _create_published_post(
         'profile_pic_real': user_info.get('profile_pic_real'),
         'comment': comment_clean,
         'date': final_date,
+        'created_at': final_date,
+        'updated_at': final_date,
+        'published_at': final_date,
+        'publication_status': 'published',
         'hashtags': tags,
         'images': images_clean,
         'privacy': privacy_clean,
@@ -1055,6 +1076,8 @@ def _create_published_post(
         doc['community_visibility'] = community.get('visibility', 'public')
 
     res = db.posts.insert_one(doc)
+    doc['_id'] = res.inserted_id
+    _sw_dispatch_notifications(doc, target_db=db, is_scheduled_origin=False)
     doc['_id'] = str(res.inserted_id)
     return doc
 
@@ -1855,6 +1878,9 @@ def get_posts():
             query = {'$and': [{'username': {'$nin': list(explore_excluded)}}, public_privacy_filter, visibility_filter]}
         else:
             query = {'$and': [public_privacy_filter, visibility_filter]}
+
+    # Pastikan postingan terjadwal / gagal / dibatalkan tidak pernah bocor ke feed sebelum dipublikasikan
+    query = {'$and': [query, PUBLISHED_POST_FILTER]}
 
     # 3. Penanganan Cursor Pagination (Keyset Pagination)
     if cursor:
@@ -4946,6 +4972,9 @@ def delete_post_endpoint(post_id=None):
     if post_doc.get('username') != current_username:
         return jsonify({'result': 'fail', 'msg': 'You do not have permission to delete this post'}), 403
 
+    if post_doc.get('publication_status') == 'publishing':
+        return jsonify({'result': 'fail', 'msg': 'Postingan sedang dalam proses publikasi, coba sesaat lagi.'}), 409
+
     # Hapus dokumen post dari database
     db.posts.delete_one({'_id': ObjectId(target_pid)})
 
@@ -5404,18 +5433,23 @@ def get_trending_posts():
         limit = 20
 
     now = datetime.now(timezone.utc)
-    match_query = {'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
+    match_query = {
+        '$and': [
+            {'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}},
+            PUBLISHED_POST_FILTER,
+        ]
+    }
     if current_username:
         blocked_or_muted = get_all_blocked_relation_usernames(current_username) | set(get_muted_usernames(current_username))
         if blocked_or_muted:
-            match_query['username'] = {'$nin': list(blocked_or_muted)}
+            match_query['$and'].append({'username': {'$nin': list(blocked_or_muted)}})
 
     if period == 'today':
         cutoff = (now - timedelta(days=1)).isoformat()
-        match_query['date'] = {'$gte': cutoff}
+        match_query['$and'].append({'date': {'$gte': cutoff}})
     elif period == 'week':
         cutoff = (now - timedelta(days=7)).isoformat()
-        match_query['date'] = {'$gte': cutoff}
+        match_query['$and'].append({'date': {'$gte': cutoff}})
 
     candidate_posts = list(db.posts.find(match_query).sort([('date', -1)]).limit(100))
     if not candidate_posts:
@@ -5519,11 +5553,12 @@ def get_tag_posts_api(tag):
     except ValueError:
         limit = 20
 
-    query = {'hashtags': clean_tag, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
+    base_tag_q = {'hashtags': clean_tag, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
     if current_username:
         blocked_or_muted = get_all_blocked_relation_usernames(current_username) | set(get_muted_usernames(current_username))
         if blocked_or_muted:
-            query['username'] = {'$nin': list(blocked_or_muted)}
+            base_tag_q['username'] = {'$nin': list(blocked_or_muted)}
+    query = {'$and': [base_tag_q, PUBLISHED_POST_FILTER]}
     total_count = db.posts.count_documents(query)
 
     if sort_mode == 'latest':
@@ -5640,7 +5675,7 @@ def search_api():
         if clean_tag_q:
             safe_tag_q = re.escape(clean_tag_q)
             pipeline = [
-                {'$match': {'hashtags': {'$regex': safe_tag_q, '$options': 'i'}, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}},
+                {'$match': {'$and': [{'hashtags': {'$regex': safe_tag_q, '$options': 'i'}, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}, PUBLISHED_POST_FILTER]}},
                 {'$unwind': '$hashtags'},
                 {'$match': {'hashtags': {'$regex': safe_tag_q, '$options': 'i'}}},
                 {'$group': {'_id': '$hashtags', 'post_count': {'$sum': 1}}},
@@ -5659,9 +5694,10 @@ def search_api():
 
     # 3. Search Posts
     if search_type in ['all', 'posts']:
-        post_query = {'comment': {'$regex': safe_q, '$options': 'i'}, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
+        base_post_q = {'comment': {'$regex': safe_q, '$options': 'i'}, 'post_type': {'$ne': 'repost'}, 'community_visibility': {'$ne': 'private'}}
         if blocked_or_muted:
-            post_query['username'] = {'$nin': list(blocked_or_muted)}
+            base_post_q['username'] = {'$nin': list(blocked_or_muted)}
+        post_query = {'$and': [base_post_q, PUBLISHED_POST_FILTER]}
         post_matches = list(db.posts.find(post_query).sort([('date', -1)]).limit(limit))
         results['posts'] = enrich_posts_metadata(post_matches, current_username)
 
@@ -7354,7 +7390,7 @@ def community_posts_api(identifier):
         except ValueError:
             return jsonify({'result': 'fail', 'msg': 'Invalid limit parameter'}), 400
 
-        query = {'community_id': cid}
+        query = {'$and': [{'community_id': cid}, PUBLISHED_POST_FILTER]}
         if cursor:
             if not ObjectId.is_valid(cursor):
                 return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
@@ -7364,6 +7400,7 @@ def community_posts_api(identifier):
             query = {
                 '$and': [
                     {'community_id': cid},
+                    PUBLISHED_POST_FILTER,
                     {'$or': [
                         {'date': {'$lt': anchor.get('date', '')}},
                         {'date': anchor.get('date', ''), '_id': {'$lt': anchor['_id']}},
@@ -8759,7 +8796,7 @@ def _upsert_daily_analytics_snapshot(username: str):
     followers_cnt = db.follows.count_documents({'following': username})
     following_cnt = db.follows.count_documents({'follower': username})
 
-    user_posts = list(db.posts.find({'username': username, 'post_type': {'$ne': 'repost'}}, {'_id': 1, 'date': 1}))
+    user_posts = list(db.posts.find({'$and': [{'username': username, 'post_type': {'$ne': 'repost'}}, PUBLISHED_POST_FILTER]}, {'_id': 1, 'date': 1}))
     post_ids = [str(p['_id']) for p in user_posts]
     posts_today = sum(1 for p in user_posts if _extract_utc_day(p.get('date', '')) == today_utc)
 
@@ -8837,6 +8874,9 @@ def post_analytics_page(post_id):
 
     if post_doc.get('username') != current_username:
         return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki izin melihat analitik postingan pengguna lain.'}), 403
+
+    if not is_post_published(post_doc):
+        return render_template('404.html', username=post_id, current_user=user_info), 404
 
     return render_template(
         'post_analytics.html',
@@ -9031,6 +9071,9 @@ def get_post_analytics_api(post_id):
     if post_doc.get('username') != current_username:
         return jsonify({'result': 'fail', 'msg': 'You do not have permission to view analytics for this post'}), 403
 
+    if not is_post_published(post_doc):
+        return jsonify({'result': 'fail', 'msg': 'Postingan terjadwal belum dipublikasikan sehingga belum memiliki data analitik.'}), 400
+
     try:
         range_key, days, cutoff_iso = _parse_analytics_range(request.args.get('range', '30d'))
     except ValueError as err:
@@ -9179,7 +9222,7 @@ def get_profile_analytics_api():
     total_followers = db.follows.count_documents({'following': current_username})
     total_following = db.follows.count_documents({'follower': current_username})
 
-    user_posts = list(db.posts.find({'username': current_username, 'post_type': {'$ne': 'repost'}}, {'_id': 1, 'date': 1}))
+    user_posts = list(db.posts.find({'$and': [{'username': current_username, 'post_type': {'$ne': 'repost'}}, PUBLISHED_POST_FILTER]}, {'_id': 1, 'date': 1}))
     post_ids = [str(p['_id']) for p in user_posts]
     posts_in_period = sum(1 for p in user_posts if _date_in_cutoff(p.get('date', ''), cutoff_iso))
 
@@ -9277,7 +9320,7 @@ def get_profile_growth_api():
 
     _upsert_daily_analytics_snapshot(current_username)
 
-    user_posts = list(db.posts.find({'username': current_username, 'post_type': {'$ne': 'repost'}}, {'_id': 1, 'date': 1}))
+    user_posts = list(db.posts.find({'$and': [{'username': current_username, 'post_type': {'$ne': 'repost'}}, PUBLISHED_POST_FILTER]}, {'_id': 1, 'date': 1}))
     post_ids = [str(p['_id']) for p in user_posts]
 
     buckets = defaultdict(lambda: {
@@ -9391,7 +9434,7 @@ def get_profile_top_posts_api():
     except ValueError:
         return jsonify({'result': 'fail', 'msg': 'Invalid pagination parameters'}), 400
 
-    user_posts = list(db.posts.find({'username': current_username, 'post_type': {'$ne': 'repost'}}))
+    user_posts = list(db.posts.find({'$and': [{'username': current_username, 'post_type': {'$ne': 'repost'}}, PUBLISHED_POST_FILTER]}))
     if cutoff_iso:
         # Filter postingan dalam rentang atau aktivitas pada rentang; jika range='all' tampilkan semua
         pass
@@ -9448,6 +9491,854 @@ def get_profile_top_posts_api():
         'total_posts': total_posts,
         'has_more': end < total_posts,
         'posts': sliced,
+    }), 200
+
+
+# ==========================================
+# SCHEDULED POSTS & CONTENT CALENDAR SUBSYSTEM
+# ==========================================
+
+
+def _get_effective_timezone_args(user_doc: dict = None):
+    req_tz = (
+        request.args.get('tz')
+        or request.args.get('timezone')
+        or (request.form.get('timezone') if request.form else None)
+        or (request.form.get('tz') if request.form else None)
+    )
+    req_offset = (
+        request.args.get('tz_offset')
+        or request.args.get('tz_offset_minutes')
+        or (request.form.get('tz_offset') if request.form else None)
+        or (request.form.get('tz_offset_minutes') if request.form else None)
+    )
+    if request.is_json:
+        jb = request.get_json(silent=True) or {}
+        req_tz = req_tz or jb.get('timezone') or jb.get('tz')
+        req_offset = req_offset if req_offset is not None else (jb.get('tz_offset') if 'tz_offset' in jb else jb.get('tz_offset_minutes'))
+    if not req_tz and user_doc:
+        req_tz = user_doc.get('timezone')
+    return req_tz, req_offset
+
+
+def _serialize_scheduled_post(doc: dict, tz_name: str = None, tz_offset_minutes=None) -> dict:
+    pub_status = doc.get('publication_status') or 'published'
+    sched_utc = doc.get('scheduled_at') or ''
+    pub_utc = doc.get('published_at') or (doc.get('date') if pub_status == 'published' else None)
+    effective_utc = pub_utc if pub_status == 'published' else (sched_utc or doc.get('created_at') or doc.get('date') or '')
+
+    eff_tz = tz_name or doc.get('scheduled_timezone') or 'UTC'
+    sched_local = _sw_format_in_timezone(sched_utc, tz_name=eff_tz, tz_offset_minutes=tz_offset_minutes) if sched_utc else None
+    effective_local = _sw_format_in_timezone(effective_utc, tz_name=eff_tz, tz_offset_minutes=tz_offset_minutes)
+
+    return {
+        '_id': str(doc['_id']),
+        'username': doc.get('username'),
+        'profile_name': doc.get('profile_name', ''),
+        'profile_pic_real': doc.get('profile_pic_real', 'profile_pics/profile_placeholder.png'),
+        'comment': doc.get('comment', ''),
+        'hashtags': doc.get('hashtags') if isinstance(doc.get('hashtags'), list) else [],
+        'images': doc.get('images') if isinstance(doc.get('images'), list) else [],
+        'privacy': doc.get('privacy', 'public'),
+        'post_type': doc.get('post_type', 'original'),
+        'poll': doc.get('poll') if doc.get('post_type') == 'poll' else None,
+        'community_id': doc.get('community_id'),
+        'community_name': doc.get('community_name'),
+        'community_slug': doc.get('community_slug'),
+        'publication_status': pub_status,
+        'scheduled_at': sched_utc,
+        'published_at': pub_utc,
+        'date': doc.get('date', ''),
+        'created_at': doc.get('created_at', doc.get('date', '')),
+        'updated_at': doc.get('updated_at', doc.get('date', '')),
+        'failed_at': doc.get('failed_at'),
+        'cancelled_at': doc.get('cancelled_at'),
+        'last_error': doc.get('last_error'),
+        'publish_attempts': int(doc.get('publish_attempts') or 0),
+        'scheduled_timezone': doc.get('scheduled_timezone') or eff_tz,
+        'scheduled_local': sched_local,
+        'effective_local': effective_local,
+        'local_date': effective_local.get('local_date', ''),
+        'local_time': effective_local.get('local_time', ''),
+        'source_draft_id': doc.get('source_draft_id'),
+    }
+
+
+def _get_owned_scheduled_post_or_error(post_id: str, username: str):
+    if not post_id or not ObjectId.is_valid(post_id):
+        return None, (jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400)
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return None, (jsonify({'result': 'fail', 'msg': 'Postingan terjadwal tidak ditemukan.'}), 404)
+    if post_doc.get('username') != username:
+        return None, (jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki izin mengakses postingan terjadwal ini.'}), 403)
+    return post_doc, None
+
+
+def _resolve_target_community_checked(comm_id_raw: str, comm_slug_raw: str, username: str):
+    cid_str = (comm_id_raw or '').strip()
+    slug_str = (comm_slug_raw or '').strip().lower()
+    if not cid_str and not slug_str:
+        return None, None
+    if not hasattr(db, 'communities'):
+        return None, (jsonify({'result': 'fail', 'msg': 'Community module unavailable'}), 500)
+    if cid_str:
+        if not ObjectId.is_valid(cid_str):
+            return None, (jsonify({'result': 'fail', 'msg': 'Invalid community ID format'}), 400)
+        comm = db.communities.find_one({'_id': ObjectId(cid_str)})
+    else:
+        comm = db.communities.find_one({'slug': slug_str})
+    if not comm:
+        return None, (jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404)
+    if not _is_community_member(str(comm['_id']), username):
+        return None, (jsonify({'result': 'fail', 'msg': 'Anda harus bergabung dengan komunitas ini untuk menjadwalkan postingan di dalamnya.'}), 403)
+    return comm, None
+
+
+def _parse_keep_images_param(json_body, existing_images: list):
+    base_images = list(existing_images) if isinstance(existing_images, list) else []
+    has_keep = (json_body is not None and 'keep_images' in json_body) or ('keep_images' in request.form)
+    if not has_keep:
+        return list(base_images), []
+
+    if json_body is not None:
+        raw_keep = json_body.get('keep_images') or []
+        keep_set = {str(x).strip() for x in (raw_keep if isinstance(raw_keep, list) else []) if str(x).strip()}
+    else:
+        keep_list = request.form.getlist('keep_images')
+        if len(keep_list) == 1 and keep_list[0].strip().startswith('['):
+            try:
+                parsed = json.loads(keep_list[0])
+                keep_set = {str(x).strip() for x in (parsed if isinstance(parsed, list) else []) if str(x).strip()}
+            except Exception:
+                raise ValueError('Format keep_images tidak valid.')
+        else:
+            keep_set = {str(x).strip() for x in keep_list if str(x).strip()}
+
+    kept = [img for img in base_images if img.get('filename') in keep_set]
+    removed = [img.get('filename') for img in base_images if img.get('filename') and img.get('filename') not in keep_set]
+    return kept, removed
+
+
+@app.route('/scheduled-posts', methods=['GET'])
+def scheduled_posts_page():
+    """Halaman manajemen Scheduled Posts privat milik pengguna terautentikasi."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'_id': False})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    scheduled_count = db.posts.count_documents({'username': current_username, 'publication_status': 'scheduled'})
+    return render_template(
+        'scheduled_posts.html',
+        user_info=user_info,
+        current_user=user_info,
+        scheduled_count=scheduled_count,
+        user_timezone=user_info.get('timezone') or 'UTC',
+    )
+
+
+@app.route('/content-calendar', methods=['GET'])
+def content_calendar_page():
+    """Halaman Content Calendar untuk melihat dan mengelola jadwal serta histori publikasi."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'_id': False})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    return render_template(
+        'content_calendar.html',
+        user_info=user_info,
+        current_user=user_info,
+        user_timezone=user_info.get('timezone') or 'UTC',
+    )
+
+
+@app.route('/api/account/timezone', methods=['POST', 'PUT'])
+def update_account_timezone_api():
+    """Menyimpan preferensi zona waktu pengguna untuk tampilan jadwal dan kalender."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_tz = (json_body.get('timezone') if json_body is not None else request.form.get('timezone')) or ''
+    raw_offset = json_body.get('tz_offset') if json_body is not None else request.form.get('tz_offset')
+
+    _tz_obj, resolved_label = _sw_resolve_timezone(tz_name=raw_tz, tz_offset_minutes=raw_offset)
+    db.users.update_one({'username': current_username}, {'$set': {'timezone': resolved_label}})
+    return jsonify({'result': 'success', 'timezone': resolved_label}), 200
+
+
+@app.route('/api/drafts/<draft_id>/schedule', methods=['POST'])
+def schedule_existing_draft_api(draft_id):
+    """Shortcut menjadwalkan draft tersimpan tanpa menduplikasi dokumen."""
+    return create_scheduled_post_api(override_draft_id=draft_id)
+
+
+@app.route('/api/posts/schedule', methods=['POST'])
+def create_scheduled_post_api(override_draft_id: str = None):
+    """
+    Menjadwalkan postingan baru (atau memindahkan draft tersimpan menjadi scheduled post ber-ID sama)
+    untuk dipublikasikan oleh worker terpisah pada waktu UTC yang tervalidasi.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username})
+    if not user_info:
+        return jsonify({'result': 'fail', 'msg': 'User profile not found'}), 404
+    if user_info.get('is_deactivated') or user_info.get('is_suspended') or user_info.get('is_restricted'):
+        return jsonify({'result': 'fail', 'msg': 'Akun Anda sedang dibatasi atau dinonaktifkan sehingga tidak dapat menjadwalkan postingan.'}), 403
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    tz_name, tz_offset = _get_effective_timezone_args(user_info)
+    _tz_obj, resolved_tz_label = _sw_resolve_timezone(tz_name=tz_name, tz_offset_minutes=tz_offset)
+
+    if json_body is not None:
+        raw_content = json_body.get('comment') if 'comment' in json_body else (json_body.get('comment_give') if 'comment_give' in json_body else json_body.get('content'))
+        raw_sched = json_body.get('scheduled_at')
+        privacy_raw = (json_body.get('privacy') or json_body.get('privacy_give') or user_info.get('default_post_privacy') or 'public')
+        comm_id_raw = json_body.get('community_id') or ''
+        comm_slug_raw = json_body.get('community_slug') or ''
+        draft_id = override_draft_id or (json_body.get('draft_id') or '')
+        post_type_req = (json_body.get('post_type') or '').strip().lower()
+        is_poll_req = post_type_req == 'poll' or any(k in json_body for k in ('options', 'poll_options'))
+    else:
+        raw_content = request.form.get('comment_give')
+        if raw_content is None:
+            raw_content = request.form.get('comment')
+        if raw_content is None:
+            raw_content = request.form.get('content')
+        raw_sched = request.form.get('scheduled_at')
+        privacy_raw = (request.form.get('privacy_give') or request.form.get('privacy') or user_info.get('default_post_privacy') or 'public')
+        comm_id_raw = request.form.get('community_id') or ''
+        comm_slug_raw = request.form.get('community_slug') or ''
+        draft_id = override_draft_id or (request.form.get('draft_id') or '')
+        post_type_req = (request.form.get('post_type') or '').strip().lower()
+        is_poll_req = post_type_req == 'poll' or any(k in request.form for k in ('options', 'options[]', 'poll_options', 'poll_options[]'))
+
+    draft_id = str(draft_id or '').strip()
+
+    try:
+        _sched_dt, sched_utc_iso = _sw_parse_scheduled_at_utc(
+            raw_sched,
+            tz_name=tz_name,
+            tz_offset_minutes=tz_offset,
+            require_future=True,
+        )
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    target_comm, comm_err = _resolve_target_community_checked(str(comm_id_raw), str(comm_slug_raw), current_username)
+    if comm_err:
+        return comm_err
+
+    draft_doc = None
+    existing_images = []
+    if draft_id:
+        draft_doc, derr = _get_owned_draft_or_error(draft_id, current_username)
+        if derr:
+            return derr
+        existing_images = draft_doc.get('images') if isinstance(draft_doc.get('images'), list) else []
+        if raw_content is None:
+            raw_content = draft_doc.get('content', '')
+
+    if raw_content is None:
+        comment_clean = ''
+    elif isinstance(raw_content, str):
+        comment_clean = raw_content.strip()
+    else:
+        return jsonify({'result': 'fail', 'msg': 'Format konten postingan tidak valid.'}), 400
+
+    poll_data = None
+    if is_poll_req:
+        try:
+            poll_data = _extract_poll_inputs_from_request(json_body=json_body, fallback_comment=comment_clean)
+            if not comment_clean:
+                comment_clean = poll_data.get('question', '').strip()
+        except ValueError as err:
+            return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    try:
+        kept_images, removed_filenames = _parse_keep_images_param(json_body, existing_images)
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    raw_files = []
+    for key in ('images', 'images[]', 'file_give'):
+        raw_files.extend(request.files.getlist(key))
+
+    total_img_count = len(kept_images) + len(raw_files)
+    if total_img_count > MAX_POST_IMAGES_COUNT:
+        return jsonify({'result': 'fail', 'msg': f'Maksimal {MAX_POST_IMAGES_COUNT} gambar dalam satu postingan.'}), 400
+
+    if not comment_clean and total_img_count == 0 and not poll_data:
+        return jsonify({'result': 'fail', 'msg': 'Isi postingan atau minimal satu gambar wajib diisi.'}), 400
+
+    if len(comment_clean) > 5000:
+        return jsonify({'result': 'fail', 'msg': 'Panjang postingan melebihi batas maksimal 5000 karakter.'}), 400
+
+    validated_new = []
+    for file_item in raw_files:
+        try:
+            validated_new.append(validate_post_image_file(file_item))
+        except ValueError as err:
+            return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    if draft_doc:
+        lock_res = db.drafts.update_one(
+            {'_id': ObjectId(draft_id), 'user_id': current_username, 'is_publishing': {'$ne': True}},
+            {'$set': {'is_publishing': True}},
+        )
+        if getattr(lock_res, 'modified_count', 0) == 0:
+            return jsonify({'result': 'fail', 'msg': 'Draft sedang diproses oleh permintaan lain.'}), 409
+
+    saved_new_images = []
+    try:
+        for data_bytes, ext, mime_type, _size in validated_new:
+            saved_new_images.append(save_post_image_file(data_bytes, ext, mime_type))
+
+        final_images = kept_images + saved_new_images
+        privacy_clean = str(privacy_raw or 'public').strip().lower()
+        if privacy_clean not in ('public', 'followers', 'private'):
+            privacy_clean = 'public'
+
+        now_iso = _sw_utc_iso()
+        tags = extract_hashtags(comment_clean)
+        created_at_val = (draft_doc.get('created_at') if draft_doc else None) or now_iso
+
+        doc = {
+            'username': current_username,
+            'profile_name': user_info.get('profile_name'),
+            'profile_pic_real': user_info.get('profile_pic_real'),
+            'comment': comment_clean,
+            'hashtags': tags,
+            'images': final_images,
+            'privacy': privacy_clean,
+            'publication_status': 'scheduled',
+            'scheduled_at': sched_utc_iso,
+            'scheduled_timezone': resolved_tz_label,
+            'published_at': None,
+            'date': created_at_val,
+            'created_at': created_at_val,
+            'updated_at': now_iso,
+            'publish_attempts': 0,
+            'publishing_started_at': None,
+            'publishing_worker_id': None,
+            'last_error': None,
+            'failed_at': None,
+            'cancelled_at': None,
+            'notifications_dispatched': False,
+        }
+        if poll_data:
+            doc['post_type'] = 'poll'
+            doc['poll'] = poll_data
+        if target_comm:
+            doc['community_id'] = str(target_comm['_id'])
+            doc['community_name'] = target_comm.get('name', '')
+            doc['community_slug'] = target_comm.get('slug', '')
+            doc['community_visibility'] = target_comm.get('visibility', 'public')
+
+        if draft_doc:
+            # Pertahankan identitas _id draft agar tidak terjadi dua salinan berbeda
+            doc['_id'] = ObjectId(draft_id)
+            doc['source_draft_id'] = draft_id
+            db.posts.insert_one(doc)
+            db.drafts.delete_one({'_id': ObjectId(draft_id)})
+            for old_fname in removed_filenames:
+                safe_delete_post_image(old_fname, check_db_refs=True)
+        else:
+            res = db.posts.insert_one(doc)
+            doc['_id'] = res.inserted_id
+
+        return jsonify({
+            'result': 'success',
+            'msg': 'Postingan berhasil dijadwalkan.',
+            'post_id': str(doc['_id']),
+            'post': _serialize_scheduled_post(doc, tz_name=resolved_tz_label, tz_offset_minutes=tz_offset),
+        }), 201
+    except Exception as exc:
+        for img in saved_new_images:
+            safe_delete_post_image(img.get('filename'), check_db_refs=False)
+        if draft_doc:
+            db.drafts.update_one({'_id': ObjectId(draft_id)}, {'$set': {'is_publishing': False}})
+        return jsonify({'result': 'fail', 'msg': f'Gagal menjadwalkan postingan: {exc}'}), 500
+
+
+@app.route('/api/posts/scheduled', methods=['GET'])
+def list_scheduled_posts_api():
+    """Mengambil daftar postingan terjadwal (privat, hanya milik pengguna terautentikasi)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'timezone': 1}) or {}
+    tz_name, tz_offset = _get_effective_timezone_args(user_info)
+
+    status_filter = (request.args.get('status') or 'scheduled').strip().lower()
+    if status_filter not in ('scheduled', 'failed', 'cancelled', 'publishing', 'all'):
+        return jsonify({'result': 'fail', 'msg': 'Filter status tidak valid.'}), 400
+
+    try:
+        page = max(1, int(request.args.get('page', '1')))
+        limit = max(1, min(int(request.args.get('limit', '20')), 50))
+    except ValueError:
+        return jsonify({'result': 'fail', 'msg': 'Parameter pagination tidak valid.'}), 400
+
+    if status_filter == 'all':
+        query = {
+            'username': current_username,
+            'publication_status': {'$in': ['scheduled', 'publishing', 'failed', 'cancelled']},
+        }
+        sort_spec = [('scheduled_at', -1), ('_id', -1)]
+    else:
+        query = {
+            'username': current_username,
+            'publication_status': status_filter,
+        }
+        sort_spec = [('scheduled_at', 1), ('_id', 1)] if status_filter == 'scheduled' else [('updated_at', -1), ('_id', -1)]
+
+    all_matching = list(db.posts.find(query).sort(sort_spec))
+    total = len(all_matching)
+    start = (page - 1) * limit
+    sliced = all_matching[start:start + limit]
+
+    counts = {
+        'scheduled': db.posts.count_documents({'username': current_username, 'publication_status': 'scheduled'}),
+        'failed': db.posts.count_documents({'username': current_username, 'publication_status': 'failed'}),
+        'cancelled': db.posts.count_documents({'username': current_username, 'publication_status': 'cancelled'}),
+        'publishing': db.posts.count_documents({'username': current_username, 'publication_status': 'publishing'}),
+    }
+
+    return jsonify({
+        'result': 'success',
+        'status': status_filter,
+        'page': page,
+        'limit': limit,
+        'total': total,
+        'has_more': (start + limit) < total,
+        'counts': counts,
+        'posts': [_serialize_scheduled_post(d, tz_name=tz_name, tz_offset_minutes=tz_offset) for d in sliced],
+    }), 200
+
+
+@app.route('/api/posts/<post_id>/schedule', methods=['GET'])
+def get_single_scheduled_post_api(post_id):
+    """Mengambil detail satu postingan terjadwal milik pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    post_doc, err = _get_owned_scheduled_post_or_error(post_id, current_username)
+    if err:
+        return err
+
+    user_info = db.users.find_one({'username': current_username}, {'timezone': 1}) or {}
+    tz_name, tz_offset = _get_effective_timezone_args(user_info)
+    return jsonify({
+        'result': 'success',
+        'post': _serialize_scheduled_post(post_doc, tz_name=tz_name, tz_offset_minutes=tz_offset),
+    }), 200
+
+
+@app.route('/api/posts/<post_id>/schedule', methods=['PUT', 'POST'])
+@app.route('/api/posts/<post_id>/reschedule', methods=['PUT', 'POST'])
+def update_scheduled_post_api(post_id):
+    """
+    Memperbarui konten, media, privasi, komunitas, dan/atau waktu jadwal postingan terjadwal
+    tanpa memublikasikannya dan dengan mempertahankan ID dokumen yang sama.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    post_doc, err = _get_owned_scheduled_post_or_error(post_id, current_username)
+    if err:
+        return err
+
+    cur_status = post_doc.get('publication_status', 'published')
+    if cur_status == 'published':
+        return jsonify({'result': 'fail', 'msg': 'Postingan yang sudah dipublikasikan tidak dapat dijadwalkan ulang.'}), 409
+    if cur_status == 'publishing':
+        return jsonify({'result': 'fail', 'msg': 'Postingan sedang diproses oleh worker publikasi.'}), 409
+
+    user_info = db.users.find_one({'username': current_username}) or {}
+    json_body = request.get_json(silent=True) if request.is_json else None
+    tz_name, tz_offset = _get_effective_timezone_args(user_info)
+    _tz_obj, resolved_tz_label = _sw_resolve_timezone(tz_name=tz_name or post_doc.get('scheduled_timezone'), tz_offset_minutes=tz_offset)
+
+    if json_body is not None:
+        raw_content = json_body.get('comment') if 'comment' in json_body else (json_body.get('comment_give') if 'comment_give' in json_body else json_body.get('content'))
+        raw_sched = json_body.get('scheduled_at')
+        privacy_raw = json_body.get('privacy') if 'privacy' in json_body else json_body.get('privacy_give')
+        has_comm_param = ('community_id' in json_body or 'community_slug' in json_body)
+        comm_id_raw = json_body.get('community_id') or ''
+        comm_slug_raw = json_body.get('community_slug') or ''
+    else:
+        raw_content = request.form.get('comment_give')
+        if raw_content is None:
+            raw_content = request.form.get('comment')
+        if raw_content is None:
+            raw_content = request.form.get('content')
+        raw_sched = request.form.get('scheduled_at')
+        privacy_raw = request.form.get('privacy_give') if 'privacy_give' in request.form else request.form.get('privacy')
+        has_comm_param = ('community_id' in request.form or 'community_slug' in request.form)
+        comm_id_raw = request.form.get('community_id') or ''
+        comm_slug_raw = request.form.get('community_slug') or ''
+
+    new_content = post_doc.get('comment', '') if raw_content is None else (raw_content.strip() if isinstance(raw_content, str) else None)
+    if new_content is None:
+        return jsonify({'result': 'fail', 'msg': 'Format konten postingan tidak valid.'}), 400
+    if len(new_content) > 5000:
+        return jsonify({'result': 'fail', 'msg': 'Panjang postingan melebihi batas maksimal 5000 karakter.'}), 400
+
+    updates = {}
+    if raw_sched is not None and str(raw_sched).strip():
+        try:
+            _sched_dt, sched_utc_iso = _sw_parse_scheduled_at_utc(
+                str(raw_sched),
+                tz_name=resolved_tz_label,
+                tz_offset_minutes=tz_offset,
+                require_future=True,
+            )
+        except ValueError as verr:
+            return jsonify({'result': 'fail', 'msg': str(verr)}), 400
+        updates['scheduled_at'] = sched_utc_iso
+        updates['scheduled_timezone'] = resolved_tz_label
+        # Rescheduling failed or cancelled post restores it to scheduled queue
+        if cur_status in ('failed', 'cancelled'):
+            updates['publication_status'] = 'scheduled'
+            updates['last_error'] = None
+            updates['failed_at'] = None
+            updates['cancelled_at'] = None
+    elif cur_status != 'scheduled':
+        return jsonify({'result': 'fail', 'msg': 'Berikan waktu jadwal baru di masa depan untuk menjadwalkan ulang postingan ini.'}), 400
+
+    existing_images = post_doc.get('images') if isinstance(post_doc.get('images'), list) else []
+    try:
+        kept_images, removed_filenames = _parse_keep_images_param(json_body, existing_images)
+    except ValueError as verr:
+        return jsonify({'result': 'fail', 'msg': str(verr)}), 400
+
+    new_files = []
+    for key in ('images', 'images[]', 'file_give'):
+        new_files.extend(request.files.getlist(key))
+
+    total_imgs = len(kept_images) + len(new_files)
+    if total_imgs > MAX_POST_IMAGES_COUNT:
+        return jsonify({'result': 'fail', 'msg': f'Maksimal {MAX_POST_IMAGES_COUNT} gambar dalam satu postingan.'}), 400
+
+    if not new_content and total_imgs == 0 and post_doc.get('post_type') != 'poll':
+        return jsonify({'result': 'fail', 'msg': 'Isi postingan atau minimal satu gambar wajib diisi.'}), 400
+
+    validated_new = []
+    for file_item in new_files:
+        try:
+            validated_new.append(validate_post_image_file(file_item))
+        except ValueError as verr:
+            return jsonify({'result': 'fail', 'msg': str(verr)}), 400
+
+    if has_comm_param:
+        if str(comm_id_raw).strip() or str(comm_slug_raw).strip():
+            target_comm, comm_err = _resolve_target_community_checked(str(comm_id_raw), str(comm_slug_raw), current_username)
+            if comm_err:
+                return comm_err
+            updates['community_id'] = str(target_comm['_id'])
+            updates['community_name'] = target_comm.get('name', '')
+            updates['community_slug'] = target_comm.get('slug', '')
+            updates['community_visibility'] = target_comm.get('visibility', 'public')
+        else:
+            updates['community_id'] = None
+            updates['community_name'] = None
+            updates['community_slug'] = None
+            updates['community_visibility'] = None
+
+    if privacy_raw is not None:
+        p_clean = str(privacy_raw).strip().lower()
+        if p_clean in ('public', 'followers', 'private'):
+            updates['privacy'] = p_clean
+
+    saved_new_images = []
+    try:
+        for data_bytes, ext, mime_type, _size in validated_new:
+            saved_new_images.append(save_post_image_file(data_bytes, ext, mime_type))
+        final_images = kept_images + saved_new_images
+        now_iso = _sw_utc_iso()
+        updates.update({
+            'comment': new_content,
+            'hashtags': extract_hashtags(new_content),
+            'images': final_images,
+            'updated_at': now_iso,
+        })
+        db.posts.update_one(
+            {'_id': ObjectId(post_id), 'username': current_username, 'publication_status': {'$in': ['scheduled', 'failed', 'cancelled']}},
+            {'$set': updates},
+        )
+    except Exception as exc:
+        for img in saved_new_images:
+            safe_delete_post_image(img.get('filename'), check_db_refs=False)
+        return jsonify({'result': 'fail', 'msg': f'Gagal memperbarui jadwal postingan: {exc}'}), 500
+
+    for old_fname in removed_filenames:
+        safe_delete_post_image(old_fname, check_db_refs=True)
+
+    updated_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    return jsonify({
+        'result': 'success',
+        'msg': 'Jadwal postingan berhasil diperbarui.',
+        'post': _serialize_scheduled_post(updated_doc, tz_name=resolved_tz_label, tz_offset_minutes=tz_offset),
+    }), 200
+
+
+@app.route('/api/posts/<post_id>/schedule', methods=['DELETE'])
+@app.route('/api/posts/<post_id>/cancel-schedule', methods=['POST'])
+def cancel_scheduled_post_api(post_id):
+    """Membatalkan jadwal publikasi postingan tanpa menghapus kontennya secara permanen."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    post_doc, err = _get_owned_scheduled_post_or_error(post_id, current_username)
+    if err:
+        return err
+
+    cur_status = post_doc.get('publication_status', 'published')
+    if cur_status == 'published':
+        return jsonify({'result': 'fail', 'msg': 'Postingan yang sudah dipublikasikan tidak dapat dibatalkan.'}), 409
+    if cur_status == 'publishing':
+        return jsonify({'result': 'fail', 'msg': 'Postingan sedang diproses oleh worker publikasi.'}), 409
+
+    now_iso = _sw_utc_iso()
+    db.posts.update_one(
+        {'_id': ObjectId(post_id), 'username': current_username},
+        {'$set': {
+            'publication_status': 'cancelled',
+            'cancelled_at': now_iso,
+            'updated_at': now_iso,
+        }},
+    )
+    updated_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    user_info = db.users.find_one({'username': current_username}, {'timezone': 1}) or {}
+    tz_name, tz_offset = _get_effective_timezone_args(user_info)
+    return jsonify({
+        'result': 'success',
+        'msg': 'Jadwal publikasi berhasil dibatalkan.',
+        'post': _serialize_scheduled_post(updated_doc, tz_name=tz_name, tz_offset_minutes=tz_offset),
+    }), 200
+
+
+@app.route('/api/posts/<post_id>/publish-now', methods=['POST'])
+def publish_scheduled_post_now_api(post_id):
+    """Memublikasikan postingan terjadwal seketika melalui pipeline worker atomik yang sama."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    outcome = _sw_publish_now(post_id, current_username, target_db=db)
+    status_name = outcome.get('status')
+    if status_name == 'invalid_id':
+        return jsonify({'result': 'fail', 'msg': outcome.get('error')}), 400
+    if status_name == 'not_found':
+        return jsonify({'result': 'fail', 'msg': outcome.get('error')}), 404
+    if status_name == 'forbidden':
+        return jsonify({'result': 'fail', 'msg': outcome.get('error')}), 403
+    if status_name == 'conflict':
+        return jsonify({'result': 'fail', 'msg': outcome.get('error')}), 409
+    if status_name == 'failed':
+        return jsonify({'result': 'fail', 'msg': outcome.get('error') or 'Gagal memublikasikan postingan.'}), 400
+    if status_name != 'published':
+        return jsonify({'result': 'fail', 'msg': 'Postingan tidak dapat dipublikasikan saat ini.'}), 409
+
+    pub_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    enriched = enrich_posts_metadata([pub_doc], current_username) if pub_doc else []
+    return jsonify({
+        'result': 'success',
+        'msg': 'Postingan berhasil dipublikasikan sekarang.',
+        'post_id': post_id,
+        'published_at': outcome.get('published_at'),
+        'post': enriched[0] if enriched else None,
+    }), 200
+
+
+@app.route('/api/posts/<post_id>/return-to-draft', methods=['POST'])
+def return_scheduled_post_to_draft_api(post_id):
+    """Mengembalikan postingan terjadwal/dibatalkan/gagal ke koleksi Draft tanpa membuat salinan ganda."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    post_doc, err = _get_owned_scheduled_post_or_error(post_id, current_username)
+    if err:
+        return err
+
+    cur_status = post_doc.get('publication_status', 'published')
+    if cur_status in ('published', 'publishing'):
+        return jsonify({'result': 'fail', 'msg': 'Postingan yang sudah atau sedang dipublikasikan tidak dapat dikembalikan ke draft.'}), 409
+    if post_doc.get('post_type') == 'poll':
+        return jsonify({'result': 'fail', 'msg': 'Polling terjadwal tidak didukung untuk disimpan sebagai draft teks.'}), 400
+
+    now_iso = _sw_utc_iso()
+    oid = ObjectId(post_id)
+    draft_doc = {
+        '_id': oid,
+        'user_id': current_username,
+        'content': post_doc.get('comment', ''),
+        'images': post_doc.get('images') if isinstance(post_doc.get('images'), list) else [],
+        'version': 1,
+        'last_client_seq': 0,
+        'created_at': post_doc.get('created_at', now_iso),
+        'updated_at': now_iso,
+        'last_saved_at': now_iso,
+        'is_publishing': False,
+    }
+    try:
+        db.drafts.delete_one({'_id': oid})
+        db.drafts.insert_one(draft_doc)
+        db.posts.delete_one({'_id': oid, 'username': current_username, 'publication_status': {'$in': ['scheduled', 'failed', 'cancelled']}})
+    except Exception as exc:
+        db.drafts.delete_one({'_id': oid})
+        return jsonify({'result': 'fail', 'msg': f'Gagal mengembalikan postingan ke draft: {exc}'}), 500
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Postingan dikembalikan ke Drafts.',
+        'draft': _serialize_draft(draft_doc),
+    }), 200
+
+
+@app.route('/api/calendar/posts', methods=['GET'])
+def get_calendar_posts_api():
+    """
+    Mengambil postingan terjadwal, dipublikasikan, gagal, dan dibatalkan milik pengguna aktif
+    untuk rentang tanggal kalender yang diminta (dikonversi sesuai timezone pengguna).
+    Hanya mengquery rentang tanggal relevan di MongoDB (tidak pernah memuat seluruh database).
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'timezone': 1}) or {}
+    tz_name, tz_offset = _get_effective_timezone_args(user_info)
+    tz_obj, resolved_tz_label = _sw_resolve_timezone(tz_name=tz_name, tz_offset_minutes=tz_offset)
+
+    month_param = (request.args.get('month') or '').strip()
+    week_start_param = (request.args.get('week_start') or '').strip()
+    start_param = (request.args.get('start') or '').strip()
+    end_param = (request.args.get('end') or '').strip()
+    status_filter = (request.args.get('status') or 'all').strip().lower()
+
+    if status_filter not in ('all', 'scheduled', 'published', 'failed', 'cancelled'):
+        return jsonify({'result': 'fail', 'msg': 'Filter status kalender tidak valid.'}), 400
+
+    if start_param and end_param:
+        s_str, e_str = start_param, end_param
+    elif week_start_param:
+        try:
+            ws = datetime.strptime(week_start_param, '%Y-%m-%d').date()
+            s_str = ws.strftime('%Y-%m-%d')
+            e_str = (ws + timedelta(days=6)).strftime('%Y-%m-%d')
+        except ValueError:
+            return jsonify({'result': 'fail', 'msg': 'Format week_start tidak valid (YYYY-MM-DD).'}), 400
+    elif month_param:
+        try:
+            parts = month_param.split('-')
+            yr, mo = int(parts[0]), int(parts[1])
+            first_day = datetime(yr, mo, 1).date()
+            next_month = datetime(yr + (1 if mo == 12 else 0), (1 if mo == 12 else mo + 1), 1).date()
+            last_day = next_month - timedelta(days=1)
+            s_str = first_day.strftime('%Y-%m-%d')
+            e_str = last_day.strftime('%Y-%m-%d')
+        except Exception:
+            return jsonify({'result': 'fail', 'msg': 'Format month tidak valid (YYYY-MM).'}), 400
+    else:
+        local_today = datetime.now(tz_obj).date()
+        first_day = local_today.replace(day=1)
+        next_month = datetime(first_day.year + (1 if first_day.month == 12 else 0), (1 if first_day.month == 12 else first_day.month + 1), 1).date()
+        last_day = next_month - timedelta(days=1)
+        s_str = first_day.strftime('%Y-%m-%d')
+        e_str = last_day.strftime('%Y-%m-%d')
+
+    try:
+        utc_start_iso, utc_end_iso, tz_label = _sw_get_local_range_utc_bounds(
+            s_str, e_str, tz_name=resolved_tz_label, tz_offset_minutes=tz_offset
+        )
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    range_branches = []
+    if status_filter in ('all', 'published'):
+        range_branches.append({
+            '$and': [
+                PUBLISHED_POST_FILTER,
+                {'date': {'$gte': utc_start_iso, '$lte': utc_end_iso}},
+            ]
+        })
+    if status_filter in ('all', 'scheduled', 'failed', 'cancelled'):
+        non_pub_statuses = ['scheduled', 'publishing', 'failed', 'cancelled'] if status_filter == 'all' else [status_filter]
+        range_branches.append({
+            'publication_status': {'$in': non_pub_statuses},
+            'scheduled_at': {'$gte': utc_start_iso, '$lte': utc_end_iso},
+        })
+
+    query = {
+        'username': current_username,
+        'post_type': {'$ne': 'repost'},
+        '$or': range_branches,
+    }
+    docs = list(db.posts.find(query).limit(300))
+
+    items = []
+    by_date = defaultdict(list)
+    summary = {'scheduled': 0, 'published': 0, 'failed': 0, 'cancelled': 0}
+
+    for d in docs:
+        item = _serialize_scheduled_post(d, tz_name=tz_label, tz_offset_minutes=tz_offset)
+        st = item['publication_status']
+        ldate = item['local_date']
+        if not ldate or ldate < s_str or ldate > e_str:
+            continue
+        if st in summary:
+            summary[st] += 1
+        elif st == 'publishing':
+            summary['scheduled'] += 1
+        items.append(item)
+        by_date[ldate].append(item)
+
+    items.sort(key=lambda x: (x.get('local_date', ''), x.get('local_time', ''), x.get('_id', '')))
+    for k in by_date:
+        by_date[k].sort(key=lambda x: (x.get('local_time', ''), x.get('_id', '')))
+
+    return jsonify({
+        'result': 'success',
+        'start': s_str,
+        'end': e_str,
+        'utc_start': utc_start_iso,
+        'utc_end': utc_end_iso,
+        'timezone': tz_label,
+        'status': status_filter,
+        'total': len(items),
+        'summary': summary,
+        'items': items,
+        'by_date': dict(by_date),
     }), 200
 
 

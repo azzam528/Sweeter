@@ -134,6 +134,10 @@ def init_indexes():
         db.poll_votes.create_index([("poll_post_id", 1), ("created_at", -1)])
         db.poll_votes.create_index([("user_id", 1), ("created_at", -1)])
         db.posts.create_index([("post_type", 1), ("poll.ends_at", 1)])
+        # 35. Index untuk Scheduled Posts & Content Calendar
+        db.posts.create_index([("publication_status", 1), ("scheduled_at", 1)])
+        db.posts.create_index([("username", 1), ("publication_status", 1), ("scheduled_at", 1)])
+        db.posts.create_index([("username", 1), ("publication_status", 1), ("date", 1)])
     except Exception as e:
         print(f"Warning saat inisialisasi index MongoDB: {e}")
 
@@ -240,7 +244,11 @@ def get_trending_hashtags(limit: int = 10, period: str = 'all') -> list:
     match_filter = {
         'hashtags': {'$exists': True, '$ne': []},
         'post_type': {'$ne': 'repost'},
-        'community_visibility': {'$ne': 'private'}
+        'community_visibility': {'$ne': 'private'},
+        '$or': [
+            {'publication_status': 'published'},
+            {'publication_status': {'$exists': False}},
+        ],
     }
     if period == 'today':
         cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
