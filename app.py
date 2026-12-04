@@ -1580,6 +1580,7 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
     my_stars = set()
     my_thumbs = set()
     my_bookmarks = set()
+    my_collection_map = {}
     my_reposts = set()
     orig_posts_map = {}
     poll_votes_map = {}
@@ -1658,6 +1659,15 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
                 'post_id': {'$in': all_query_ids},
                 'username': current_username
             }))
+            if hasattr(db, 'bookmark_collection_items'):
+                for item in db.bookmark_collection_items.find({
+                    'post_id': {'$in': all_query_ids},
+                    'owner_id': current_username,
+                }):
+                    pid_k = item.get('post_id')
+                    cid_v = item.get('collection_id')
+                    if pid_k and cid_v:
+                        my_collection_map.setdefault(pid_k, []).append(cid_v)
             my_reposts = set(db.posts.distinct('original_post_id', {
                 'original_post_id': {'$in': all_query_ids},
                 'post_type': 'repost',
@@ -1677,6 +1687,7 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         op['count_repost'] = repost_counts.get(opid, 0)
         op['repost_by_me'] = opid in my_reposts
         op['is_bookmarked'] = opid in my_bookmarks
+        op['bookmark_collection_ids'] = my_collection_map.get(opid, [])
         op['is_mine'] = (op.get('username') == current_username)
         op['is_edited'] = bool(op.get('is_edited', False))
         op['images'] = op.get('images') if isinstance(op.get('images'), list) else []
@@ -1703,6 +1714,7 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         post['count_repost'] = repost_counts.get(pid, 0)
         post['repost_by_me'] = pid in my_reposts
         post['is_bookmarked'] = pid in my_bookmarks
+        post['bookmark_collection_ids'] = my_collection_map.get(pid, [])
         post['is_mine'] = (post.get('username') == current_username)
         post['is_edited'] = bool(post.get('is_edited', False))
         post['images'] = post.get('images') if isinstance(post.get('images'), list) else []
@@ -3157,6 +3169,10 @@ def change_username():
     db.follow_requests.update_many({'requester': current_username}, {'$set': {'requester': new_username}})
     db.follow_requests.update_many({'target': current_username}, {'$set': {'target': new_username}})
     db.bookmarks.update_many({'username': current_username}, {'$set': {'username': new_username}})
+    if hasattr(db, 'bookmark_collections'):
+        db.bookmark_collections.update_many({'owner_id': current_username}, {'$set': {'owner_id': new_username}})
+    if hasattr(db, 'bookmark_collection_items'):
+        db.bookmark_collection_items.update_many({'owner_id': current_username}, {'$set': {'owner_id': new_username}})
     db.blocks.update_many({'blocker': current_username}, {'$set': {'blocker': new_username}})
     db.blocks.update_many({'blocked': current_username}, {'$set': {'blocked': new_username}})
     db.mutes.update_many({'muter': current_username}, {'$set': {'muter': new_username}})
@@ -3443,6 +3459,8 @@ def delete_account():
         if hasattr(db, 'comment_reactions'):
             db.comment_reactions.delete_many({'post_id': {'$in': post_ids}})
         db.bookmarks.delete_many({'post_id': {'$in': post_ids}})
+        if hasattr(db, 'bookmark_collection_items'):
+            db.bookmark_collection_items.delete_many({'post_id': {'$in': post_ids}})
         db.likes.delete_many({'post_id': {'$in': post_ids}})
         db.stars.delete_many({'post_id': {'$in': post_ids}})
         db.thumbs.delete_many({'post_id': {'$in': post_ids}})
@@ -3456,6 +3474,10 @@ def delete_account():
     if hasattr(db, 'comment_reactions'):
         db.comment_reactions.delete_many({'username': current_username})
     db.bookmarks.delete_many({'username': current_username})
+    if hasattr(db, 'bookmark_collections'):
+        db.bookmark_collections.delete_many({'owner_id': current_username})
+    if hasattr(db, 'bookmark_collection_items'):
+        db.bookmark_collection_items.delete_many({'owner_id': current_username})
     db.likes.delete_many({'username': current_username})
     db.stars.delete_many({'username': current_username})
     db.thumbs.delete_many({'username': current_username})
@@ -4243,8 +4265,10 @@ def take_moderation_action(report_id):
         if target_post:
             # Hapus dokumen postingan
             db.posts.delete_one({'_id': ObjectId(target_id)})
-            # Bersihkan referensi terkait (bookmarks, reactions, comments, reposts, notifications, images)
+            # Bersihkan referensi terkait (bookmarks, collection items, reactions, comments, reposts, notifications, images)
             db.bookmarks.delete_many({'post_id': target_id})
+            if hasattr(db, 'bookmark_collection_items'):
+                db.bookmark_collection_items.delete_many({'post_id': target_id})
             db.likes.delete_many({'post_id': target_id})
             db.stars.delete_many({'post_id': target_id})
             db.thumbs.delete_many({'post_id': target_id})
@@ -4553,7 +4577,9 @@ def unbookmark_post(post_id=None):
     if not ObjectId.is_valid(target_pid):
         return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
 
-    db.bookmarks.delete_one({'username': current_username, 'post_id': target_pid})
+    db.bookmarks.delete_many({'username': current_username, 'post_id': target_pid})
+    if hasattr(db, 'bookmark_collection_items'):
+        db.bookmark_collection_items.delete_many({'owner_id': current_username, 'post_id': target_pid})
 
     return jsonify({
         'result': 'success',
@@ -4608,6 +4634,7 @@ def get_bookmarks_api():
             return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
 
     bookmark_docs = list(db.bookmarks.find(b_query).sort([('created_at', -1), ('_id', -1)]).limit(limit))
+    q_filter = (request.args.get('q') or '').strip().lower()
 
     # Ambil postingan terkait dari db.posts
     post_ids = [b['post_id'] for b in bookmark_docs if ObjectId.is_valid(b.get('post_id', ''))]
@@ -4616,17 +4643,29 @@ def get_bookmarks_api():
 
     valid_posts = []
     stale_bookmark_ids = []
+    stale_post_ids = []
     for b in bookmark_docs:
         pid = b['post_id']
         if pid in posts_map:
-            valid_posts.append(posts_map[pid])
+            pdoc = posts_map[pid]
+            if not _user_can_access_post(pdoc, current_username):
+                continue
+            if q_filter:
+                haystack = f"{pdoc.get('comment', '')} {pdoc.get('username', '')} {pdoc.get('profile_name', '')}".lower()
+                tags_str = ' '.join(pdoc.get('hashtags') or []).lower()
+                if q_filter not in haystack and q_filter not in tags_str:
+                    continue
+            valid_posts.append(pdoc)
         else:
             # Postingan telah dihapus: tandai stale bookmark untuk dibersihkan
             stale_bookmark_ids.append(b['_id'])
+            stale_post_ids.append(pid)
 
     # Pembersihan bookmark yang usang (postingan sudah tidak ada)
     if stale_bookmark_ids:
         db.bookmarks.delete_many({'_id': {'$in': stale_bookmark_ids}})
+        if stale_post_ids and hasattr(db, 'bookmark_collection_items'):
+            db.bookmark_collection_items.delete_many({'owner_id': current_username, 'post_id': {'$in': stale_post_ids}})
 
     # Perkaya postingan dengan metadata komentar, reaksi, kepemilikan, dan bookmark
     valid_posts = enrich_posts_metadata(valid_posts, current_username)
@@ -4980,6 +5019,8 @@ def delete_post_endpoint(post_id=None):
 
     # Bersihkan relasi dan dependensi postingan
     db.bookmarks.delete_many({'post_id': target_pid})
+    if hasattr(db, 'bookmark_collection_items'):
+        db.bookmark_collection_items.delete_many({'post_id': target_pid})
     db.likes.delete_many({'post_id': target_pid})
     db.stars.delete_many({'post_id': target_pid})
     db.thumbs.delete_many({'post_id': target_pid})
@@ -6779,6 +6820,8 @@ def delete_community_api(identifier):
     for p in comm_posts:
         pid_str = str(p['_id'])
         db.bookmarks.delete_many({'post_id': pid_str})
+        if hasattr(db, 'bookmark_collection_items'):
+            db.bookmark_collection_items.delete_many({'post_id': pid_str})
         db.likes.delete_many({'post_id': pid_str})
         db.stars.delete_many({'post_id': pid_str})
         db.thumbs.delete_many({'post_id': pid_str})
@@ -10339,6 +10382,683 @@ def get_calendar_posts_api():
         'summary': summary,
         'items': items,
         'by_date': dict(by_date),
+    }), 200
+
+
+# ==========================================
+# BOOKMARK COLLECTIONS SUBSYSTEM
+# ==========================================
+
+BOOKMARK_COLLECTION_NAME_MAX = 80
+BOOKMARK_COLLECTION_DESC_MAX = 300
+MAX_COLLECTIONS_PER_USER = 100
+
+
+def _normalize_collection_name(name: str) -> str:
+    return re.sub(r'\s+', ' ', str(name or '')).strip().lower()
+
+
+def _validate_collection_inputs(raw_name, raw_desc=None, name_required: bool = True):
+    clean_name = None
+    norm_name = None
+    if raw_name is not None:
+        if not isinstance(raw_name, str):
+            raise ValueError('Format nama koleksi tidak valid.')
+        clean_name = re.sub(r'\s+', ' ', raw_name).strip()
+        if not clean_name:
+            raise ValueError('Nama koleksi tidak boleh kosong.')
+        if len(clean_name) > BOOKMARK_COLLECTION_NAME_MAX:
+            raise ValueError(f'Nama koleksi maksimal {BOOKMARK_COLLECTION_NAME_MAX} karakter.')
+        norm_name = clean_name.lower()
+    elif name_required:
+        raise ValueError('Nama koleksi wajib diisi.')
+
+    clean_desc = None
+    if raw_desc is not None:
+        if not isinstance(raw_desc, str):
+            raise ValueError('Format deskripsi koleksi tidak valid.')
+        clean_desc = raw_desc.strip()
+        if len(clean_desc) > BOOKMARK_COLLECTION_DESC_MAX:
+            raise ValueError(f'Deskripsi koleksi maksimal {BOOKMARK_COLLECTION_DESC_MAX} karakter.')
+
+    return clean_name, norm_name, clean_desc
+
+
+def _batch_collection_post_counts(collection_ids: list, owner_username: str) -> dict:
+    """Mengambil jumlah postingan dalam daftar koleksi secara batch (tanpa N+1 query)."""
+    counts = {str(cid): 0 for cid in (collection_ids or []) if cid}
+    if not counts or not hasattr(db, 'bookmark_collection_items'):
+        return counts
+
+    cid_list = list(counts.keys())
+    try:
+        pipeline = [
+            {'$match': {'owner_id': owner_username, 'collection_id': {'$in': cid_list}}},
+            {'$group': {'_id': '$collection_id', 'count': {'$sum': 1}}},
+        ]
+        for row in db.bookmark_collection_items.aggregate(pipeline):
+            cid_val = str(row.get('_id', ''))
+            if cid_val in counts:
+                counts[cid_val] = int(row.get('count', 0))
+    except Exception:
+        for item in db.bookmark_collection_items.find({'owner_id': owner_username, 'collection_id': {'$in': cid_list}}):
+            cid_val = str(item.get('collection_id', ''))
+            if cid_val in counts:
+                counts[cid_val] += 1
+    return counts
+
+
+def _serialize_bookmark_collection(doc: dict, post_count: int = 0, contains_post=None) -> dict:
+    out = {
+        '_id': str(doc['_id']),
+        'owner_id': doc.get('owner_id'),
+        'name': doc.get('name', ''),
+        'description': doc.get('description', ''),
+        'post_count': int(post_count),
+        'created_at': doc.get('created_at', ''),
+        'updated_at': doc.get('updated_at', ''),
+    }
+    if contains_post is not None:
+        out['contains_post'] = bool(contains_post)
+    return out
+
+
+def _get_owned_collection_or_error(collection_id: str, username: str):
+    if not hasattr(db, 'bookmark_collections'):
+        return None, (jsonify({'result': 'fail', 'msg': 'Bookmark collections unavailable'}), 500)
+    if not collection_id or not ObjectId.is_valid(collection_id):
+        return None, (jsonify({'result': 'fail', 'msg': 'Invalid collection ID format'}), 400)
+    coll = db.bookmark_collections.find_one({'_id': ObjectId(collection_id)})
+    if not coll:
+        return None, (jsonify({'result': 'fail', 'msg': 'Koleksi tidak ditemukan.'}), 404)
+    if coll.get('owner_id') != username:
+        return None, (jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki izin mengakses koleksi ini.'}), 403)
+    return coll, None
+
+
+def _ensure_base_bookmark_exists(username: str, post_id: str):
+    """Memastikan record bookmark utama di db.bookmarks ada tanpa membuat duplikasi."""
+    existing = db.bookmarks.find_one({'username': username, 'post_id': post_id})
+    if existing:
+        return existing
+    now_iso = datetime.now(timezone.utc).isoformat()
+    doc = {
+        'username': username,
+        'post_id': post_id,
+        'created_at': now_iso,
+    }
+    try:
+        res = db.bookmarks.insert_one(doc)
+        doc['_id'] = res.inserted_id
+        return doc
+    except DuplicateKeyError:
+        return db.bookmarks.find_one({'username': username, 'post_id': post_id})
+
+
+@app.route('/bookmarks/collections/<collection_id>', methods=['GET'])
+def bookmark_collection_detail_page(collection_id):
+    """Halaman detail privat untuk satu koleksi bookmark milik pengguna."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return redirect(url_for('login'))
+
+    current_username = payload.get('id')
+    user_info = db.users.find_one({'username': current_username}, {'_id': False})
+    if not user_info:
+        return redirect(url_for('login'))
+
+    if not collection_id or not ObjectId.is_valid(collection_id):
+        return render_template('404.html', username=collection_id, current_user=user_info), 404
+
+    coll = db.bookmark_collections.find_one({'_id': ObjectId(collection_id)})
+    if not coll:
+        return render_template('404.html', username=collection_id, current_user=user_info), 404
+
+    if coll.get('owner_id') != current_username:
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki izin melihat koleksi privat ini.'}), 403
+
+    post_count = db.bookmark_collection_items.count_documents({
+        'collection_id': str(coll['_id']),
+        'owner_id': current_username,
+    })
+    serialized = _serialize_bookmark_collection(coll, post_count=post_count)
+    return render_template(
+        'bookmark_collection_detail.html',
+        user_info=user_info,
+        current_user=user_info,
+        collection=serialized,
+    )
+
+
+@app.route('/api/bookmark-collections', methods=['GET'])
+def list_bookmark_collections_api():
+    """Mengambil daftar koleksi bookmark privat milik pengguna terautentikasi."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not hasattr(db, 'bookmark_collections'):
+        return jsonify({'result': 'success', 'collections': [], 'total': 0}), 200
+
+    sort_by = (request.args.get('sort') or 'created_desc').strip().lower()
+    q_filter = (request.args.get('q') or '').strip().lower()
+    check_post_id = (request.args.get('post_id') or '').strip()
+
+    sort_map = {
+        'created_desc': [('created_at', -1), ('_id', -1)],
+        'newest': [('created_at', -1), ('_id', -1)],
+        'created_asc': [('created_at', 1), ('_id', 1)],
+        'oldest': [('created_at', 1), ('_id', 1)],
+        'name_asc': [('normalized_name', 1), ('_id', 1)],
+        'name_desc': [('normalized_name', -1), ('_id', -1)],
+    }
+    sort_spec = sort_map.get(sort_by, [('created_at', -1), ('_id', -1)])
+
+    docs = list(db.bookmark_collections.find({'owner_id': current_username}).sort(sort_spec))
+    if q_filter:
+        docs = [
+            d for d in docs
+            if q_filter in (d.get('name') or '').lower() or q_filter in (d.get('description') or '').lower()
+        ]
+
+    cids = [str(d['_id']) for d in docs]
+    counts_map = _batch_collection_post_counts(cids, current_username)
+
+    post_member_set = None
+    if check_post_id and ObjectId.is_valid(check_post_id) and hasattr(db, 'bookmark_collection_items'):
+        post_member_set = set(db.bookmark_collection_items.distinct('collection_id', {
+            'owner_id': current_username,
+            'post_id': check_post_id,
+        }))
+
+    collections = [
+        _serialize_bookmark_collection(
+            d,
+            post_count=counts_map.get(str(d['_id']), 0),
+            contains_post=(str(d['_id']) in post_member_set) if post_member_set is not None else None,
+        )
+        for d in docs
+    ]
+
+    return jsonify({
+        'result': 'success',
+        'collections': collections,
+        'total': len(collections),
+        'sort': sort_by,
+    }), 200
+
+
+@app.route('/api/bookmark-collections', methods=['POST'])
+def create_bookmark_collection_api():
+    """Membuat koleksi bookmark baru milik pengguna terautentikasi."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if db.bookmark_collections.count_documents({'owner_id': current_username}) >= MAX_COLLECTIONS_PER_USER:
+        return jsonify({'result': 'fail', 'msg': f'Maksimal {MAX_COLLECTIONS_PER_USER} koleksi per akun.'}), 400
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_name = (json_body.get('name') if json_body is not None else request.form.get('name'))
+    raw_desc = (json_body.get('description') if json_body is not None else request.form.get('description'))
+    if raw_desc is None:
+        raw_desc = ''
+
+    try:
+        clean_name, norm_name, clean_desc = _validate_collection_inputs(raw_name, raw_desc, name_required=True)
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    if db.bookmark_collections.find_one({'owner_id': current_username, 'normalized_name': norm_name}):
+        return jsonify({'result': 'fail', 'msg': 'Anda sudah memiliki koleksi dengan nama tersebut.'}), 409
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    doc = {
+        'owner_id': current_username,
+        'name': clean_name,
+        'normalized_name': norm_name,
+        'description': clean_desc or '',
+        'created_at': now_iso,
+        'updated_at': now_iso,
+    }
+    try:
+        res = db.bookmark_collections.insert_one(doc)
+        doc['_id'] = res.inserted_id
+    except DuplicateKeyError:
+        return jsonify({'result': 'fail', 'msg': 'Anda sudah memiliki koleksi dengan nama tersebut.'}), 409
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Koleksi bookmark berhasil dibuat.',
+        'collection': _serialize_bookmark_collection(doc, post_count=0),
+    }), 201
+
+
+@app.route('/api/bookmark-collections/<collection_id>', methods=['GET'])
+def get_bookmark_collection_api(collection_id):
+    """Mengambil metadata detail satu koleksi bookmark milik pengguna."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    coll, err = _get_owned_collection_or_error(collection_id, current_username)
+    if err:
+        return err
+
+    count_val = db.bookmark_collection_items.count_documents({
+        'collection_id': str(coll['_id']),
+        'owner_id': current_username,
+    })
+    return jsonify({
+        'result': 'success',
+        'collection': _serialize_bookmark_collection(coll, post_count=count_val),
+    }), 200
+
+
+@app.route('/api/bookmark-collections/<collection_id>', methods=['PUT', 'POST'])
+def update_bookmark_collection_api(collection_id):
+    """Memperbarui nama dan/atau deskripsi koleksi bookmark milik pengguna."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    coll, err = _get_owned_collection_or_error(collection_id, current_username)
+    if err:
+        return err
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    if json_body is not None:
+        has_name = 'name' in json_body
+        raw_name = json_body.get('name')
+        has_desc = 'description' in json_body
+        raw_desc = json_body.get('description')
+    else:
+        has_name = 'name' in request.form
+        raw_name = request.form.get('name')
+        has_desc = 'description' in request.form
+        raw_desc = request.form.get('description')
+
+    if not has_name and not has_desc:
+        return jsonify({'result': 'fail', 'msg': 'Berikan nama atau deskripsi baru untuk diperbarui.'}), 400
+
+    try:
+        clean_name, norm_name, clean_desc = _validate_collection_inputs(
+            raw_name if has_name else None,
+            raw_desc if has_desc else None,
+            name_required=has_name,
+        )
+    except ValueError as verr:
+        return jsonify({'result': 'fail', 'msg': str(verr)}), 400
+
+    updates = {'updated_at': datetime.now(timezone.utc).isoformat()}
+    if has_name:
+        dup = db.bookmark_collections.find_one({
+            'owner_id': current_username,
+            'normalized_name': norm_name,
+            '_id': {'$ne': ObjectId(collection_id)},
+        })
+        if dup:
+            return jsonify({'result': 'fail', 'msg': 'Anda sudah memiliki koleksi dengan nama tersebut.'}), 409
+        updates['name'] = clean_name
+        updates['normalized_name'] = norm_name
+
+    if has_desc:
+        updates['description'] = clean_desc or ''
+
+    try:
+        db.bookmark_collections.update_one(
+            {'_id': ObjectId(collection_id), 'owner_id': current_username},
+            {'$set': updates},
+        )
+    except DuplicateKeyError:
+        return jsonify({'result': 'fail', 'msg': 'Anda sudah memiliki koleksi dengan nama tersebut.'}), 409
+
+    updated_doc = db.bookmark_collections.find_one({'_id': ObjectId(collection_id)})
+    post_count = db.bookmark_collection_items.count_documents({
+        'collection_id': str(coll['_id']),
+        'owner_id': current_username,
+    })
+    return jsonify({
+        'result': 'success',
+        'msg': 'Koleksi berhasil diperbarui.',
+        'collection': _serialize_bookmark_collection(updated_doc, post_count=post_count),
+    }), 200
+
+
+@app.route('/api/bookmark-collections/<collection_id>', methods=['DELETE'])
+@app.route('/api/bookmark-collections/<collection_id>/delete', methods=['POST'])
+def delete_bookmark_collection_api(collection_id):
+    """
+    Menghapus koleksi bookmark milik pengguna beserta daftar keanggotaan di dalamnya.
+    Tidak menghapus postingan asli dan tidak menghapus bookmark umum di db.bookmarks.
+    """
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    coll, err = _get_owned_collection_or_error(collection_id, current_username)
+    if err:
+        return err
+
+    cid = str(coll['_id'])
+    db.bookmark_collections.delete_one({'_id': ObjectId(cid), 'owner_id': current_username})
+    db.bookmark_collection_items.delete_many({'collection_id': cid, 'owner_id': current_username})
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Koleksi berhasil dihapus. Bookmark utama Anda tetap tersimpan.',
+        'collection_id': cid,
+    }), 200
+
+
+@app.route('/api/bookmark-collections/<collection_id>/posts/<post_id>', methods=['POST'])
+def add_post_to_bookmark_collection_api(collection_id, post_id):
+    """Menambahkan postingan ke dalam koleksi bookmark tertentu (otomatis menyimpan bookmark utama jika belum ada)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    coll, err = _get_owned_collection_or_error(collection_id, current_username)
+    if err:
+        return err
+
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+    if not _user_can_access_post(post_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki akses ke postingan ini.'}), 403
+
+    cid = str(coll['_id'])
+    pid = str(post_doc['_id'])
+
+    # Pastikan bookmark utama tersimpan tanpa duplikasi
+    _ensure_base_bookmark_exists(current_username, pid)
+
+    # Cek jika sudah menjadi anggota koleksi ini
+    existing_item = db.bookmark_collection_items.find_one({
+        'collection_id': cid,
+        'post_id': pid,
+        'owner_id': current_username,
+    })
+    if existing_item:
+        cnt = db.bookmark_collection_items.count_documents({'collection_id': cid, 'owner_id': current_username})
+        return jsonify({
+            'result': 'success',
+            'msg': 'Postingan sudah tersimpan dalam koleksi ini.',
+            'added': False,
+            'already_in_collection': True,
+            'collection_id': cid,
+            'post_id': pid,
+            'post_count': cnt,
+        }), 200
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        db.bookmark_collection_items.insert_one({
+            'collection_id': cid,
+            'post_id': pid,
+            'owner_id': current_username,
+            'created_at': now_iso,
+        })
+        added_flag = True
+        status_code = 201
+    except DuplicateKeyError:
+        added_flag = False
+        status_code = 200
+
+    # Tangani edge case jika koleksi dihapus paralel saat request berjalan
+    if not db.bookmark_collections.find_one({'_id': ObjectId(cid), 'owner_id': current_username}):
+        db.bookmark_collection_items.delete_many({'collection_id': cid, 'owner_id': current_username})
+        return jsonify({'result': 'fail', 'msg': 'Koleksi baru saja dihapus.'}), 404
+
+    cnt = db.bookmark_collection_items.count_documents({'collection_id': cid, 'owner_id': current_username})
+    return jsonify({
+        'result': 'success',
+        'msg': 'Postingan ditambahkan ke koleksi.' if added_flag else 'Postingan sudah ada di koleksi.',
+        'added': added_flag,
+        'already_in_collection': not added_flag,
+        'collection_id': cid,
+        'post_id': pid,
+        'post_count': cnt,
+    }), status_code
+
+
+@app.route('/api/bookmark-collections/<collection_id>/posts/<post_id>', methods=['DELETE'])
+@app.route('/api/bookmark-collections/<collection_id>/posts/<post_id>/remove', methods=['POST'])
+def remove_post_from_bookmark_collection_api(collection_id, post_id):
+    """Menghapus postingan dari koleksi tertentu tanpa menghapus bookmark utama maupun postingan asli."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    coll, err = _get_owned_collection_or_error(collection_id, current_username)
+    if err:
+        return err
+
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    cid = str(coll['_id'])
+    pid = str(post_id)
+    res = db.bookmark_collection_items.delete_one({
+        'collection_id': cid,
+        'post_id': pid,
+        'owner_id': current_username,
+    })
+    cnt = db.bookmark_collection_items.count_documents({'collection_id': cid, 'owner_id': current_username})
+    return jsonify({
+        'result': 'success',
+        'msg': 'Postingan dihapus dari koleksi.',
+        'removed': getattr(res, 'deleted_count', 0) > 0,
+        'collection_id': cid,
+        'post_id': pid,
+        'post_count': cnt,
+    }), 200
+
+
+@app.route('/api/bookmarks/<post_id>/collections', methods=['PUT', 'POST'])
+def sync_post_bookmark_collections_api(post_id):
+    """Menyelaraskan keanggotaan koleksi untuk satu postingan milik pengguna (dipakai picker multi-koleksi)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+    if not _user_can_access_post(post_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki akses ke postingan ini.'}), 403
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_cids = json_body.get('collection_ids') if json_body is not None else request.form.getlist('collection_ids')
+    if not isinstance(raw_cids, list):
+        return jsonify({'result': 'fail', 'msg': 'collection_ids harus berupa array.'}), 400
+
+    target_cids = []
+    seen = set()
+    for cid in raw_cids:
+        cstr = str(cid or '').strip()
+        if not cstr or cstr in seen:
+            continue
+        if not ObjectId.is_valid(cstr):
+            return jsonify({'result': 'fail', 'msg': f'Invalid collection ID: {cstr}'}), 400
+        seen.add(cstr)
+        target_cids.append(cstr)
+
+    if target_cids:
+        owned_docs = list(db.bookmark_collections.find({
+            '_id': {'$in': [ObjectId(x) for x in target_cids]},
+            'owner_id': current_username,
+        }))
+        if len(owned_docs) != len(target_cids):
+            return jsonify({'result': 'fail', 'msg': 'Satu atau lebih koleksi tidak ditemukan atau bukan milik Anda.'}), 403
+        _ensure_base_bookmark_exists(current_username, str(post_doc['_id']))
+
+    pid = str(post_doc['_id'])
+    current_items = list(db.bookmark_collection_items.find({'owner_id': current_username, 'post_id': pid}))
+    existing_cids = {it.get('collection_id') for it in current_items}
+    desired_cids = set(target_cids)
+
+    to_add = desired_cids - existing_cids
+    to_remove = existing_cids - desired_cids
+
+    if to_remove:
+        db.bookmark_collection_items.delete_many({
+            'owner_id': current_username,
+            'post_id': pid,
+            'collection_id': {'$in': list(to_remove)},
+        })
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for cid in to_add:
+        try:
+            db.bookmark_collection_items.insert_one({
+                'collection_id': cid,
+                'post_id': pid,
+                'owner_id': current_username,
+                'created_at': now_iso,
+            })
+        except DuplicateKeyError:
+            pass
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Koleksi bookmark berhasil diperbarui.',
+        'post_id': pid,
+        'collection_ids': list(desired_cids),
+        'is_bookmarked': bool(db.bookmarks.find_one({'username': current_username, 'post_id': pid})),
+    }), 200
+
+
+@app.route('/api/bookmark-collections/<collection_id>/posts', methods=['GET'])
+def get_bookmark_collection_posts_api(collection_id):
+    """Mengambil postingan di dalam satu koleksi milik pengguna dengan pagination, sorting, & pencarian."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    coll, err = _get_owned_collection_or_error(collection_id, current_username)
+    if err:
+        return err
+
+    cid = str(coll['_id'])
+    cursor = (request.args.get('cursor') or '').strip()
+    sort_dir_raw = (request.args.get('sort') or 'newest').strip().lower()
+    sort_dir = 1 if sort_dir_raw == 'oldest' else -1
+    q_filter = (request.args.get('q') or '').strip().lower()
+
+    limit_raw = (request.args.get('limit') or '20').strip()
+    try:
+        limit = max(1, min(int(limit_raw), 50))
+    except ValueError:
+        return jsonify({'result': 'fail', 'msg': 'Invalid limit parameter'}), 400
+
+    base_q = {'collection_id': cid, 'owner_id': current_username}
+    if cursor:
+        if not ObjectId.is_valid(cursor):
+            return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
+        anchor = db.bookmark_collection_items.find_one({'_id': ObjectId(cursor), 'collection_id': cid, 'owner_id': current_username})
+        if not anchor:
+            return jsonify({'result': 'fail', 'msg': 'Cursor not found'}), 404
+        c_date = anchor.get('created_at', '')
+        c_id = anchor['_id']
+        cmp_op = '$gt' if sort_dir == 1 else '$lt'
+        item_q = {
+            '$and': [
+                base_q,
+                {'$or': [
+                    {'created_at': {cmp_op: c_date}},
+                    {'created_at': c_date, '_id': {cmp_op: c_id}},
+                ]},
+            ]
+        }
+    else:
+        item_q = base_q
+
+    sort_spec = [('created_at', sort_dir), ('_id', sort_dir)]
+
+    if q_filter:
+        # Ketika ada pencarian teks dalam koleksi, evaluasi item dalam urutan bookmark & paginasi hasil yang cocok
+        all_items = list(db.bookmark_collection_items.find(item_q).sort(sort_spec).limit(200))
+        post_oids = [ObjectId(it['post_id']) for it in all_items if ObjectId.is_valid(it.get('post_id', ''))]
+        posts_map = {str(p['_id']): p for p in db.posts.find({'_id': {'$in': post_oids}})}
+
+        valid_posts = []
+        stale_item_ids = []
+        matched_items = []
+        for it in all_items:
+            pid = it.get('post_id')
+            pdoc = posts_map.get(pid)
+            if not pdoc:
+                stale_item_ids.append(it['_id'])
+                continue
+            if not _user_can_access_post(pdoc, current_username):
+                continue
+            haystack = f"{pdoc.get('comment', '')} {pdoc.get('username', '')} {pdoc.get('profile_name', '')}".lower()
+            tags_str = ' '.join(pdoc.get('hashtags') or []).lower()
+            if q_filter in haystack or q_filter in tags_str:
+                matched_items.append(it)
+                valid_posts.append(pdoc)
+                if len(valid_posts) >= limit + 1:
+                    break
+
+        if stale_item_ids:
+            db.bookmark_collection_items.delete_many({'_id': {'$in': stale_item_ids}})
+
+        has_more = len(valid_posts) > limit
+        valid_posts = valid_posts[:limit]
+        matched_items = matched_items[:limit]
+        next_cursor = str(matched_items[-1]['_id']) if (has_more and matched_items) else None
+    else:
+        item_docs = list(db.bookmark_collection_items.find(item_q).sort(sort_spec).limit(limit + 1))
+        has_more = len(item_docs) > limit
+        page_items = item_docs[:limit]
+
+        post_oids = [ObjectId(it['post_id']) for it in page_items if ObjectId.is_valid(it.get('post_id', ''))]
+        posts_map = {str(p['_id']): p for p in db.posts.find({'_id': {'$in': post_oids}})}
+
+        valid_posts = []
+        stale_item_ids = []
+        for it in page_items:
+            pid = it.get('post_id')
+            pdoc = posts_map.get(pid)
+            if not pdoc:
+                stale_item_ids.append(it['_id'])
+                continue
+            if not _user_can_access_post(pdoc, current_username):
+                continue
+            valid_posts.append(pdoc)
+
+        if stale_item_ids:
+            db.bookmark_collection_items.delete_many({'_id': {'$in': stale_item_ids}})
+
+        next_cursor = str(page_items[-1]['_id']) if (has_more and page_items) else None
+
+    enriched_posts = enrich_posts_metadata(valid_posts, current_username)
+    total_count = db.bookmark_collection_items.count_documents({'collection_id': cid, 'owner_id': current_username})
+
+    return jsonify({
+        'result': 'success',
+        'collection': _serialize_bookmark_collection(coll, post_count=total_count),
+        'posts': enriched_posts,
+        'total_count': total_count,
+        'has_more': has_more,
+        'next_cursor': next_cursor,
     }), 200
 
 

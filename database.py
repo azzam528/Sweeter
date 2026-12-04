@@ -138,6 +138,13 @@ def init_indexes():
         db.posts.create_index([("publication_status", 1), ("scheduled_at", 1)])
         db.posts.create_index([("username", 1), ("publication_status", 1), ("scheduled_at", 1)])
         db.posts.create_index([("username", 1), ("publication_status", 1), ("date", 1)])
+        # 36. Index untuk Bookmark Collections & Membership Items
+        db.bookmark_collections.create_index([("owner_id", 1), ("normalized_name", 1)], unique=True)
+        db.bookmark_collections.create_index([("owner_id", 1), ("created_at", -1)])
+        db.bookmark_collection_items.create_index([("collection_id", 1), ("post_id", 1)], unique=True)
+        db.bookmark_collection_items.create_index([("collection_id", 1), ("created_at", -1), ("_id", -1)])
+        db.bookmark_collection_items.create_index([("owner_id", 1), ("post_id", 1)])
+        db.bookmark_collection_items.create_index([("post_id", 1)])
     except Exception as e:
         print(f"Warning saat inisialisasi index MongoDB: {e}")
 

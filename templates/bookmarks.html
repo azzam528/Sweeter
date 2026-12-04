@@ -205,16 +205,59 @@
 
         <!-- Sticky Bookmarks Header -->
         <section class="sticky top-16 z-20 backdrop-blur-md bg-surface/90 px-space-md py-space-sm mb-space-md border-b border-surface-container/60">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-2 mb-space-xs">
             <div>
-              <h1 class="font-headline-sm text-headline-sm font-bold text-primary">Bookmarks</h1>
-              <p class="font-caption text-caption text-on-surface-variant">Postingan yang Anda simpan untuk dibaca kembali</p>
+              <h1 class="font-headline-sm text-headline-sm font-bold text-primary m-0">Bookmarks</h1>
+              <p class="font-caption text-caption text-on-surface-variant m-0">Postingan yang Anda simpan untuk dibaca kembali</p>
             </div>
-            <div class="text-on-surface-variant font-label-sm text-label-sm">
-              <span id="bookmark-count-display">{{ bookmark_count }}</span> tersimpan
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="text-on-surface-variant font-label-sm text-label-sm">
+                <span id="bookmark-count-display">{{ bookmark_count }}</span> tersimpan
+              </span>
+              <button type="button" id="btn-new-collection-top" onclick="open_bookmark_collection_modal()"
+                      class="px-3 py-1 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-sm text-label-sm border-0 cursor-pointer flex items-center gap-1 shadow-sm">
+                <span class="material-symbols-outlined text-[16px]">create_new_folder</span>
+                <span>Koleksi Baru</span>
+              </button>
             </div>
           </div>
+
+          <!-- Search Saved Posts -->
+          <div class="relative flex items-center mt-space-xs mb-space-xs">
+            <span class="material-symbols-outlined absolute left-3 text-on-surface-variant text-[18px]">search</span>
+            <input id="bookmarks-search-input" type="text" maxlength="100"
+                   oninput="debounced_search_bookmarks()"
+                   placeholder="Cari postingan tersimpan..."
+                   class="w-full pl-9 pr-4 py-1.5 bg-surface-container-low rounded-full font-body-sm text-body-sm text-on-surface placeholder:text-on-surface-variant outline-none focus:bg-surface-container-lowest focus:ring-1 focus:ring-primary-container"/>
+          </div>
+
+          <!-- Responsive Collection Filter Pills -->
+          <div id="bookmarks-collections-pills" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1 pb-0.5">
+            <button type="button" data-collection-id="" onclick="select_bookmarks_view('')"
+                    class="bm-col-pill px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-label-sm text-label-sm font-semibold border-0 cursor-pointer whitespace-nowrap">
+              Semua Bookmark
+            </button>
+          </div>
         </section>
+
+        <!-- Active Collection Banner (when viewing a specific collection inline) -->
+        <div id="active-collection-banner" class="hidden mb-space-md p-space-md rounded-xl bg-surface-container-lowest border border-outline-variant/30 shadow-sm">
+          <div class="flex items-start justify-between gap-2 flex-wrap">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="material-symbols-outlined text-primary text-[20px]">folder</span>
+                <h2 id="active-col-title" class="font-headline-sm text-[17px] font-bold text-on-surface m-0 truncate"></h2>
+                <span id="active-col-count" class="px-2 py-0.5 rounded-full bg-surface-container text-on-surface-variant font-caption text-caption">0</span>
+              </div>
+              <p id="active-col-desc" class="font-body-sm text-body-sm text-on-surface-variant mt-1 mb-0"></p>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <a id="active-col-detail-link" href="#" class="px-3 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-caption text-caption no-underline">Buka Halaman</a>
+              <button type="button" id="active-col-edit-btn" class="px-3 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-caption text-caption border-0 cursor-pointer">Ubah</button>
+              <button type="button" id="active-col-delete-btn" class="px-3 py-1 rounded-full bg-error-container/70 hover:bg-error-container text-on-error-container font-caption text-caption border-0 cursor-pointer">Hapus</button>
+            </div>
+          </div>
+        </div>
 
         <!-- ===== DYNAMIC BOOKMARKS STREAM ===== -->
         <div id="post-box" class="flex flex-col gap-space-md">
@@ -244,10 +287,32 @@
   <!-- ===== RIGHT SIDEBAR ===== -->
   <aside class="hidden xl:flex flex-col fixed top-16 right-[max(1rem,calc((100vw-80rem)/2+2.5rem))] h-[calc(100vh-4rem)] w-[320px] z-30 py-space-lg pl-space-md overflow-y-auto">
     <div class="flex flex-col gap-space-lg">
+      <!-- Bookmark Collections Sidebar Card -->
+      <div class="p-space-lg bg-surface-container-lowest rounded-xl shadow-[0_4px_16px_-2px_rgba(88,48,48,0.03)]">
+        <div class="flex items-center justify-between gap-2 mb-space-sm">
+          <h3 class="font-headline-sm text-headline-sm text-on-surface m-0">Koleksi</h3>
+          <div class="flex items-center gap-1.5">
+            <select id="bookmarks-collections-sort" onchange="load_bookmark_collections()" aria-label="Urutkan koleksi"
+                    class="px-2 py-0.5 rounded-full bg-surface-container-low text-on-surface-variant font-caption text-caption border border-outline-variant/50">
+              <option value="created_desc">Terbaru</option>
+              <option value="name_asc">Nama A-Z</option>
+              <option value="name_desc">Nama Z-A</option>
+            </select>
+            <button type="button" onclick="open_bookmark_collection_modal()"
+                    class="p-1 rounded-full bg-secondary-container hover:bg-primary-fixed text-primary border-0 cursor-pointer flex items-center justify-center" title="Buat Koleksi Baru">
+              <span class="material-symbols-outlined text-[18px]">add</span>
+            </button>
+          </div>
+        </div>
+        <div id="bookmarks-collections-sidebar" class="flex flex-col gap-1.5">
+          <p class="font-caption text-caption text-outline m-0">Memuat koleksi…</p>
+        </div>
+      </div>
+
       <div class="p-space-lg bg-surface-container-lowest rounded-xl shadow-[0_4px_16px_-2px_rgba(88,48,48,0.03)]">
         <h3 class="font-headline-sm text-headline-sm text-on-surface mb-space-md">Saved Posts</h3>
         <p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
-          Bookmark bersifat privat. Hanya Anda yang dapat melihat postingan yang Anda simpan di halaman ini.
+          Bookmark dan koleksi bersifat privat. Menghapus koleksi tidak akan menghapus postingan asli atau daftar bookmark utama Anda.
         </p>
       </div>
       <footer class="px-space-sm font-caption text-caption text-on-surface-variant flex flex-wrap gap-x-space-md gap-y-space-xs leading-relaxed">
@@ -265,6 +330,9 @@
   $(document).ready(function () {
     window.isBookmarksPage = true;
     load_bookmarks('', false);
+    if (typeof load_bookmark_collections === 'function') {
+      load_bookmark_collections();
+    }
 
     // Infinite scroll
     $(window).on('scroll', function () {
@@ -310,6 +378,51 @@
       <button type="button" id="btn-submit-quote" onclick="submit_quote_post()" class="px-5 py-1.5 rounded-full bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary transition-colors border-0 cursor-pointer shadow-sm">
         Kirim Kutipan
       </button>
+    </div>
+  </div>
+</div>
+
+<!-- Create / Rename Bookmark Collection Modal -->
+<div id="bookmark-collection-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+  <div class="bg-surface-container-lowest rounded-2xl w-full max-w-md shadow-xl border border-outline-variant/30 p-space-lg">
+    <div class="flex items-center justify-between mb-space-md">
+      <h3 id="bm-col-modal-title" class="font-headline-sm text-[18px] font-bold text-primary m-0">Buat Koleksi Bookmark</h3>
+      <button type="button" onclick="close_bookmark_collection_modal()" class="p-1 rounded-full hover:bg-surface-container text-on-surface-variant border-0 bg-transparent cursor-pointer">
+        <span class="material-symbols-outlined text-[20px]">close</span>
+      </button>
+    </div>
+    <input type="hidden" id="bm-col-edit-id" value=""/>
+    <div id="bm-col-modal-error" class="hidden mb-space-sm px-3 py-2 rounded-lg bg-error-container text-on-error-container font-label-sm text-label-sm"></div>
+    <div class="flex flex-col gap-space-sm">
+      <div>
+        <label for="bm-col-name-input" class="block font-label-sm text-label-sm text-on-surface-variant mb-1">Nama Koleksi (Maks. 80 karakter)</label>
+        <input id="bm-col-name-input" type="text" maxlength="80" placeholder="mis. Learning Resources, DevOps..."
+               class="w-full bg-surface-container-low rounded-xl px-3.5 py-2 font-body-md text-body-md text-on-surface border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container"/>
+      </div>
+      <div>
+        <label for="bm-col-desc-input" class="block font-label-sm text-label-sm text-on-surface-variant mb-1">Deskripsi (Opsional)</label>
+        <textarea id="bm-col-desc-input" rows="3" maxlength="300" placeholder="Catatan singkat isi koleksi..."
+                  class="w-full bg-surface-container-low rounded-xl px-3.5 py-2 font-body-sm text-body-sm text-on-surface border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container resize-none"></textarea>
+      </div>
+    </div>
+    <div class="flex items-center justify-end gap-2 mt-space-lg pt-space-sm border-t border-surface-container-high">
+      <button type="button" onclick="close_bookmark_collection_modal()" class="px-4 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Batal</button>
+      <button type="button" id="bm-col-save-btn" onclick="submit_bookmark_collection_modal()" class="px-5 py-1.5 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md border-0 cursor-pointer shadow-sm">Simpan</button>
+    </div>
+  </div>
+</div>
+
+<!-- Delete Collection Confirmation Modal -->
+<div id="delete-collection-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+  <div class="bg-surface-container-lowest rounded-2xl w-full max-w-sm shadow-xl border border-outline-variant/30 p-space-lg">
+    <h3 class="font-headline-sm text-[17px] font-bold text-error mb-2 m-0">Hapus Koleksi Bookmark?</h3>
+    <p id="delete-col-confirm-text" class="font-body-sm text-body-sm text-on-surface-variant mb-space-md">
+      Koleksi ini akan dihapus. Postingan asli dan daftar Bookmark utama Anda tidak akan terhapus.
+    </p>
+    <input type="hidden" id="delete-col-id" value=""/>
+    <div class="flex items-center justify-end gap-2">
+      <button type="button" onclick="$('#delete-collection-modal').addClass('hidden')" class="px-4 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Batal</button>
+      <button type="button" id="btn-confirm-delete-col" onclick="confirm_delete_bookmark_collection()" class="px-4 py-1.5 rounded-full bg-error text-on-error font-label-sm text-label-sm border-0 cursor-pointer shadow-sm">Ya, Hapus Koleksi</button>
     </div>
   </div>
 </div>

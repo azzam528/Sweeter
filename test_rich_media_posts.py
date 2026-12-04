@@ -333,6 +333,8 @@ class _MockDB:
         self.post_impressions = _MockCollection()
         self.profile_visits = _MockCollection()
         self.daily_analytics = _MockCollection()
+        self.bookmark_collections = _MockCollection()
+        self.bookmark_collection_items = _MockCollection()
 
 
 def run_tests(use_mock_db=False):
