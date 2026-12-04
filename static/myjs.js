@@ -538,12 +538,17 @@ function render_post_card(post, isStitch) {
           </a>
         </div>
 
-        <!-- Bookmark Button -->
-        <a class="flex items-center gap-1 group hover:text-primary transition-colors cursor-pointer text-inherit no-underline btn-bookmark ${is_bookmarked ? 'text-primary font-bold' : ''}" aria-label="bookmark" onclick="toggle_bookmark('${target_post_id}')" title="Bookmark">
-          <span class="icon is-small">
-            <i class="fa ${is_bookmarked ? 'fa-bookmark text-primary' : 'fa-bookmark-o'}" id="bookmark-icon-${target_post_id}" aria-hidden="true"></i>
-          </span>
-        </a>
+        <!-- Bookmark & Collections Picker Buttons -->
+        <div class="flex items-center gap-2">
+          <a class="flex items-center gap-1 group hover:text-primary transition-colors cursor-pointer text-inherit no-underline btn-bookmark ${is_bookmarked ? 'text-primary font-bold' : ''}" aria-label="bookmark" onclick="toggle_bookmark('${target_post_id}')" title="Bookmark">
+            <span class="icon is-small">
+              <i class="fa ${is_bookmarked ? 'fa-bookmark text-primary' : 'fa-bookmark-o'}" id="bookmark-icon-${target_post_id}" aria-hidden="true"></i>
+            </span>
+          </a>
+          <button type="button" class="flex items-center gap-0.5 hover:text-primary transition-colors cursor-pointer border-0 bg-transparent p-0 text-inherit btn-bookmark-collections ${(Array.isArray(post['bookmark_collection_ids']) && post['bookmark_collection_ids'].length) ? 'text-primary font-bold' : ''}" aria-label="bookmark-collections" id="bookmark-col-btn-${target_post_id}" onclick="open_bookmark_collections_picker('${target_post_id}')" title="Simpan ke Koleksi">
+            <span class="material-symbols-outlined text-[18px]">create_new_folder</span>
+          </button>
+        </div>
       </div>
 
       <!-- Container Komentar (Collapsible) -->
@@ -672,6 +677,9 @@ function render_post_card(post, isStitch) {
             <div class="level-right">
               <a class="level-item is-sparta btn-bookmark ${is_bookmarked ? 'has-text-primary' : ''}" aria-label="bookmark" onclick="toggle_bookmark('${target_post_id}')" title="Bookmark">
                 <span class="icon is-small"><i class="fa ${is_bookmarked ? 'fa-bookmark' : 'fa-bookmark-o'}" id="bookmark-icon-${target_post_id}"></i></span>
+              </a>
+              <a class="level-item is-sparta btn-bookmark-collections ${(Array.isArray(post['bookmark_collection_ids']) && post['bookmark_collection_ids'].length) ? 'has-text-primary' : ''}" aria-label="bookmark-collections" id="bookmark-col-btn-${target_post_id}" onclick="open_bookmark_collections_picker('${target_post_id}')" title="Simpan ke Koleksi">
+                <span class="icon is-small"><i class="fa fa-folder-o"></i></span>
               </a>
             </div>
           </nav>
@@ -1754,9 +1762,15 @@ function load_bookmarks(cursor, append = false) {
     }
   }
 
-  let requestUrl = '/api/bookmarks?limit=20';
+  let requestUrl = window.activeBookmarkCollectionId
+    ? `/api/bookmark-collections/${encodeURIComponent(window.activeBookmarkCollectionId)}/posts?limit=20`
+    : '/api/bookmarks?limit=20';
   if (cursor) {
     requestUrl += `&cursor=${encodeURIComponent(cursor)}`;
+  }
+  const searchQ = ($('#bookmarks-search-input').val() || '').trim();
+  if (searchQ) {
+    requestUrl += `&q=${encodeURIComponent(searchQ)}`;
   }
 
   $.ajax({
@@ -7107,4 +7121,491 @@ function open_calendar_item_detail(postId) {
   }
 
   $('#calendar-detail-modal').removeClass('hidden');
+}
+
+// ==========================================
+// BOOKMARK COLLECTIONS & PICKER CONTROLLERS
+// ==========================================
+
+window.bookmarkCollectionsCache = [];
+window.activeBookmarkCollectionId = '';
+window.bookmarkPickerPostId = '';
+window._bmSearchTimer = null;
+window._colDetailSearchTimer = null;
+
+function _ensure_bookmark_picker_modal_exists() {
+  if ($('#bookmark-collections-picker-modal').length) return;
+  const html = `
+    <div id="bookmark-collections-picker-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+      <div class="bg-surface-container-lowest rounded-2xl w-full max-w-md shadow-xl border border-outline-variant/30 p-space-lg max-h-[85vh] flex flex-col">
+        <div class="flex items-center justify-between mb-space-sm">
+          <h3 class="font-headline-sm text-[17px] font-bold text-primary m-0 flex items-center gap-1.5">
+            <span class="material-symbols-outlined text-[20px]">collections_bookmark</span>
+            <span>Simpan ke Koleksi</span>
+          </h3>
+          <button type="button" onclick="close_bookmark_collections_picker()" class="p-1 rounded-full hover:bg-surface-container text-on-surface-variant border-0 bg-transparent cursor-pointer">
+            <span class="material-symbols-outlined text-[20px]">close</span>
+          </button>
+        </div>
+
+        <div id="bm-picker-error" class="hidden mb-2 px-3 py-1.5 rounded-lg bg-error-container text-on-error-container font-caption text-caption"></div>
+
+        <!-- Quick Create Inline Collection inside Picker -->
+        <div class="flex items-center gap-1.5 mb-space-sm">
+          <input id="bm-picker-quick-name" type="text" maxlength="80" placeholder="Buat koleksi baru..."
+                 class="flex-1 bg-surface-container-low rounded-full px-3.5 py-1.5 font-body-sm text-body-sm text-on-surface border border-outline-variant/60 focus:outline-none focus:ring-1 focus:ring-primary-container"/>
+          <button type="button" onclick="quick_create_collection_in_picker()"
+                  class="px-3.5 py-1.5 rounded-full bg-secondary-container hover:bg-primary-fixed text-on-secondary-container font-label-sm text-label-sm border-0 cursor-pointer shrink-0">
+            + Buat
+          </button>
+        </div>
+
+        <div id="bm-picker-list" class="flex-1 overflow-y-auto flex flex-col gap-1.5 py-1">
+          <p class="font-caption text-caption text-outline text-center py-4 m-0">Memuat koleksi…</p>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 mt-space-md pt-space-sm border-t border-surface-container-high">
+          <a href="/bookmarks" class="font-caption text-caption text-primary hover:underline no-underline">Kelola Bookmark</a>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="close_bookmark_collections_picker()" class="px-4 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Tutup</button>
+            <button type="button" id="bm-picker-save-btn" onclick="save_bookmark_collections_picker()" class="px-5 py-1.5 rounded-full bg-primary-container hover:bg-primary text-on-primary font-label-sm text-label-sm border-0 cursor-pointer shadow-sm">Simpan</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  $('body').append(html);
+}
+
+function open_bookmark_collections_picker(postId) {
+  if (!postId) return;
+  _ensure_bookmark_picker_modal_exists();
+  window.bookmarkPickerPostId = postId;
+  $('#bm-picker-error').addClass('hidden').text('');
+  $('#bm-picker-quick-name').val('');
+  $('#bm-picker-list').html('<p class="font-caption text-caption text-outline text-center py-4 m-0"><i class="fa fa-spinner fa-spin mr-1"></i> Memuat koleksi…</p>');
+  $('#bookmark-collections-picker-modal').removeClass('hidden');
+
+  $.ajax({
+    type: 'GET',
+    url: `/api/bookmark-collections?post_id=${encodeURIComponent(postId)}`,
+    success: function (res) {
+      if (res.result !== 'success') {
+        $('#bm-picker-error').text(res.msg || 'Gagal memuat koleksi.').removeClass('hidden');
+        return;
+      }
+      const cols = res.collections || [];
+      window.bookmarkCollectionsCache = cols;
+      render_bookmark_picker_items(cols);
+    },
+    error: function (xhr) {
+      if (xhr.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal memuat koleksi.';
+      $('#bm-picker-error').text(msg).removeClass('hidden');
+    }
+  });
+}
+
+function render_bookmark_picker_items(cols) {
+  const $list = $('#bm-picker-list');
+  if (!cols.length) {
+    $list.html('<p class="font-caption text-caption text-on-surface-variant text-center py-4 m-0">Belum ada koleksi. Buat koleksi baru di atas untuk mengorganisir bookmark Anda.</p>');
+    return;
+  }
+  $list.empty();
+  cols.forEach(c => {
+    const cid = escapeHtml(c._id);
+    const checkedAttr = c.contains_post ? 'checked' : '';
+    $list.append(`
+      <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface-container-low hover:bg-surface-container cursor-pointer">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <input type="checkbox" class="bm-picker-checkbox rounded text-primary" value="${cid}" ${checkedAttr}/>
+          <div class="min-w-0">
+            <div class="font-label-md text-label-md text-on-surface truncate">${escapeHtml(c.name)}</div>
+            ${c.description ? `<div class="font-caption text-caption text-outline truncate">${escapeHtml(c.description)}</div>` : ''}
+          </div>
+        </div>
+        <span class="px-2 py-0.5 rounded-full bg-surface-container-lowest text-on-surface-variant font-caption text-caption shrink-0">${c.post_count || 0}</span>
+      </label>
+    `);
+  });
+}
+
+function close_bookmark_collections_picker() {
+  $('#bookmark-collections-picker-modal').addClass('hidden');
+}
+
+function quick_create_collection_in_picker() {
+  const name = ($('#bm-picker-quick-name').val() || '').trim();
+  $('#bm-picker-error').addClass('hidden').text('');
+  if (!name) {
+    $('#bm-picker-error').text('Masukkan nama koleksi terlebih dahulu.').removeClass('hidden');
+    return;
+  }
+  $.ajax({
+    type: 'POST',
+    url: '/api/bookmark-collections',
+    contentType: 'application/json',
+    data: JSON.stringify({ name: name }),
+    success: function (res) {
+      if (res.result === 'success' && res.collection) {
+        $('#bm-picker-quick-name').val('');
+        const newCol = { ...res.collection, contains_post: true };
+        window.bookmarkCollectionsCache.unshift(newCol);
+        render_bookmark_picker_items(window.bookmarkCollectionsCache);
+        if (window.isBookmarksPage || window.isCollectionDetailPage) {
+          load_bookmark_collections();
+        }
+      }
+    },
+    error: function (xhr) {
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal membuat koleksi.';
+      $('#bm-picker-error').text(msg).removeClass('hidden');
+    }
+  });
+}
+
+function save_bookmark_collections_picker() {
+  const postId = window.bookmarkPickerPostId;
+  if (!postId) return;
+  const selectedIds = [];
+  $('#bm-picker-list .bm-picker-checkbox:checked').each(function () {
+    selectedIds.push($(this).val());
+  });
+
+  const $btn = $('#bm-picker-save-btn');
+  $btn.prop('disabled', true);
+  $.ajax({
+    type: 'PUT',
+    url: `/api/bookmarks/${encodeURIComponent(postId)}/collections`,
+    contentType: 'application/json',
+    data: JSON.stringify({ collection_ids: selectedIds }),
+    success: function (res) {
+      if (res.result === 'success') {
+        const $icon = $(`#bookmark-icon-${postId}`);
+        const $btnBm = $(`#${postId} a[aria-label='bookmark']`);
+        if (res.is_bookmarked) {
+          $icon.removeClass('fa-bookmark-o').addClass('fa-bookmark text-primary');
+          $btnBm.addClass('text-primary font-bold has-text-primary');
+        }
+        const $colBtn = $(`#bookmark-col-btn-${postId}`);
+        if ($colBtn.length) {
+          $colBtn.toggleClass('text-primary font-bold has-text-primary', selectedIds.length > 0);
+        }
+        if (window.postsCache && window.postsCache[postId]) {
+          window.postsCache[postId].bookmark_collection_ids = res.collection_ids || selectedIds;
+          window.postsCache[postId].is_bookmarked = Boolean(res.is_bookmarked);
+        }
+        close_bookmark_collections_picker();
+        if (window.isBookmarksPage) {
+          load_bookmark_collections();
+          if (window.activeBookmarkCollectionId) load_bookmarks('', false);
+        }
+        if (window.isCollectionDetailPage) {
+          load_bookmark_collections();
+          load_collection_detail_posts('', false);
+        }
+      } else {
+        $('#bm-picker-error').text(res.msg || 'Gagal menyimpan koleksi.').removeClass('hidden');
+      }
+    },
+    error: function (xhr) {
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal menyimpan koleksi.';
+      $('#bm-picker-error').text(msg).removeClass('hidden');
+    },
+    complete: function () {
+      $btn.prop('disabled', false);
+    }
+  });
+}
+
+function load_bookmark_collections() {
+  const sortVal = $('#bookmarks-collections-sort').val() || 'created_desc';
+  $.ajax({
+    type: 'GET',
+    url: `/api/bookmark-collections?sort=${encodeURIComponent(sortVal)}`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const cols = res.collections || [];
+      window.bookmarkCollectionsCache = cols;
+      render_bookmark_collections_ui(cols);
+    }
+  });
+}
+
+function render_bookmark_collections_ui(cols) {
+  const $pills = $('#bookmarks-collections-pills');
+  if ($pills.length) {
+    $pills.empty();
+    const isAllActive = !window.activeBookmarkCollectionId;
+    $pills.append(`
+      <button type="button" data-collection-id="" onclick="select_bookmarks_view('')"
+              class="bm-col-pill px-3 py-1 rounded-full ${isAllActive ? 'bg-secondary-container text-on-secondary-container font-semibold' : 'bg-surface-container text-on-surface-variant'} font-label-sm text-label-sm border-0 cursor-pointer whitespace-nowrap">
+        Semua Bookmark
+      </button>
+    `);
+    cols.forEach(c => {
+      const cid = escapeHtml(c._id);
+      const active = window.activeBookmarkCollectionId === c._id;
+      $pills.append(`
+        <button type="button" data-collection-id="${cid}" onclick="select_bookmarks_view('${cid}')"
+                class="bm-col-pill px-3 py-1 rounded-full ${active ? 'bg-secondary-container text-on-secondary-container font-semibold' : 'bg-surface-container text-on-surface-variant'} font-label-sm text-label-sm border-0 cursor-pointer whitespace-nowrap">
+          ${escapeHtml(c.name)} (${c.post_count || 0})
+        </button>
+      `);
+    });
+  }
+
+  const $side = $('#bookmarks-collections-sidebar');
+  if ($side.length) {
+    $side.empty();
+    if (!cols.length) {
+      $side.html('<p class="font-caption text-caption text-on-surface-variant m-0">Belum ada koleksi. Klik + untuk membuat.</p>');
+      return;
+    }
+    cols.forEach(c => {
+      const cid = escapeHtml(c._id);
+      const isCur = (window.activeBookmarkCollectionId === c._id) || (window.activeCollectionDetailId === c._id);
+      $side.append(`
+        <div class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl ${isCur ? 'bg-secondary-container text-on-secondary-container font-semibold' : 'bg-surface-container-low hover:bg-surface-container'} transition-colors">
+          <a href="/bookmarks/collections/${cid}" class="flex items-center gap-2 min-w-0 flex-1 no-underline text-inherit">
+            <span class="material-symbols-outlined text-[18px] text-primary shrink-0">folder</span>
+            <span class="font-label-sm text-label-sm truncate">${escapeHtml(c.name)}</span>
+          </a>
+          <span class="px-2 py-0.5 rounded-full bg-surface-container-lowest text-on-surface-variant font-caption text-caption shrink-0">${c.post_count || 0}</span>
+        </div>
+      `);
+    });
+  }
+}
+
+function select_bookmarks_view(collectionId) {
+  window.activeBookmarkCollectionId = collectionId || '';
+  window.bookmarksNextCursor = null;
+  window.bookmarksHasMore = false;
+  render_bookmark_collections_ui(window.bookmarkCollectionsCache || []);
+
+  const $banner = $('#active-collection-banner');
+  if (window.activeBookmarkCollectionId) {
+    const col = (window.bookmarkCollectionsCache || []).find(c => c._id === window.activeBookmarkCollectionId);
+    if (col) {
+      $('#active-col-title').text(col.name);
+      $('#active-col-count').text(`${col.post_count || 0} post`);
+      $('#active-col-desc').text(col.description || '').toggleClass('hidden', !col.description);
+      $('#active-col-detail-link').attr('href', `/bookmarks/collections/${encodeURIComponent(col._id)}`);
+      $('#active-col-edit-btn').off('click').on('click', () => open_bookmark_collection_modal(col._id));
+      $('#active-col-delete-btn').off('click').on('click', () => open_delete_collection_modal(col._id, col.name));
+      $banner.removeClass('hidden');
+    }
+  } else {
+    $banner.addClass('hidden');
+  }
+  load_bookmarks('', false);
+}
+
+function debounced_search_bookmarks() {
+  clearTimeout(window._bmSearchTimer);
+  window._bmSearchTimer = setTimeout(() => load_bookmarks('', false), 300);
+}
+
+function open_bookmark_collection_modal(editColId = '') {
+  $('#bm-col-modal-error').addClass('hidden').text('');
+  $('#bm-col-edit-id').val(editColId || '');
+  if (editColId) {
+    const existing = (window.bookmarkCollectionsCache || []).find(c => c._id === editColId);
+    $('#bm-col-modal-title').text('Edit Koleksi Bookmark');
+    $('#bm-col-name-input').val(existing ? existing.name : ($('#collection-detail-name').text() || '').trim());
+    $('#bm-col-desc-input').val(existing ? existing.description : ($('#collection-detail-desc').text() || '').trim());
+  } else {
+    $('#bm-col-modal-title').text('Buat Koleksi Bookmark');
+    $('#bm-col-name-input').val('');
+    $('#bm-col-desc-input').val('');
+  }
+  $('#bookmark-collection-modal').removeClass('hidden');
+  $('#bm-col-name-input').focus();
+}
+
+function close_bookmark_collection_modal() {
+  $('#bookmark-collection-modal').addClass('hidden');
+}
+
+function submit_bookmark_collection_modal() {
+  const editId = ($('#bm-col-edit-id').val() || '').trim();
+  const name = ($('#bm-col-name-input').val() || '').trim();
+  const description = ($('#bm-col-desc-input').val() || '').trim();
+
+  $('#bm-col-modal-error').addClass('hidden').text('');
+  if (!name) {
+    $('#bm-col-modal-error').text('Nama koleksi wajib diisi.').removeClass('hidden');
+    return;
+  }
+
+  const $btn = $('#bm-col-save-btn');
+  $btn.prop('disabled', true);
+  $.ajax({
+    type: editId ? 'PUT' : 'POST',
+    url: editId ? `/api/bookmark-collections/${encodeURIComponent(editId)}` : '/api/bookmark-collections',
+    contentType: 'application/json',
+    data: JSON.stringify({ name: name, description: description }),
+    success: function (res) {
+      if (res.result === 'success' && res.collection) {
+        close_bookmark_collection_modal();
+        load_bookmark_collections();
+        if (window.isCollectionDetailPage && editId === window.activeCollectionDetailId) {
+          $('#collection-detail-name').text(res.collection.name);
+          $('#collection-detail-desc').text(res.collection.description || '').toggleClass('hidden', !res.collection.description);
+        }
+        if (window.isBookmarksPage && editId === window.activeBookmarkCollectionId) {
+          $('#active-col-title').text(res.collection.name);
+          $('#active-col-desc').text(res.collection.description || '').toggleClass('hidden', !res.collection.description);
+        }
+      } else {
+        $('#bm-col-modal-error').text(res.msg || 'Gagal menyimpan koleksi.').removeClass('hidden');
+      }
+    },
+    error: function (xhr) {
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal menyimpan koleksi.';
+      $('#bm-col-modal-error').text(msg).removeClass('hidden');
+    },
+    complete: function () {
+      $btn.prop('disabled', false);
+    }
+  });
+}
+
+function open_delete_collection_modal(colId, colName) {
+  $('#delete-col-id').val(colId || '');
+  $('#delete-col-confirm-text').text(`Koleksi "${colName || ''}" akan dihapus. Postingan asli dan daftar Bookmark utama Anda tidak akan terhapus.`);
+  $('#delete-collection-modal').removeClass('hidden');
+}
+
+function confirm_delete_bookmark_collection() {
+  const colId = ($('#delete-col-id').val() || '').trim();
+  if (!colId) return;
+  const $btn = $('#btn-confirm-delete-col');
+  $btn.prop('disabled', true);
+  $.ajax({
+    type: 'DELETE',
+    url: `/api/bookmark-collections/${encodeURIComponent(colId)}`,
+    success: function (res) {
+      $('#delete-collection-modal').addClass('hidden');
+      if (res.result === 'success') {
+        if (window.isCollectionDetailPage && colId === window.activeCollectionDetailId) {
+          window.location.href = '/bookmarks';
+          return;
+        }
+        if (window.activeBookmarkCollectionId === colId) {
+          window.activeBookmarkCollectionId = '';
+          $('#active-collection-banner').addClass('hidden');
+        }
+        load_bookmark_collections();
+        if (window.isBookmarksPage) load_bookmarks('', false);
+      }
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal menghapus koleksi.');
+    },
+    complete: function () {
+      $btn.prop('disabled', false);
+    }
+  });
+}
+
+function debounced_search_collection_detail() {
+  clearTimeout(window._colDetailSearchTimer);
+  window._colDetailSearchTimer = setTimeout(() => load_collection_detail_posts('', false), 300);
+}
+
+function load_collection_detail_posts(cursor = '', append = false) {
+  const colId = window.activeCollectionDetailId;
+  if (!colId || window.bookmarksLoading) return;
+  window.bookmarksLoading = true;
+
+  const isStitch = $('body').hasClass('bg-background');
+  const sortMode = $('#collection-posts-sort').val() || 'newest';
+  const q = ($('#collection-posts-search').val() || '').trim();
+
+  if (append) {
+    $('#feed-loading').removeClass('hidden');
+  } else {
+    $('#load-more-container').addClass('hidden');
+    $('#post-box').html('<div class="text-center text-on-surface-variant py-8 font-body-sm"><i class="fa fa-spinner fa-spin text-xl text-primary mr-2"></i> Memuat isi koleksi…</div>');
+  }
+
+  let url = `/api/bookmark-collections/${encodeURIComponent(colId)}/posts?limit=20&sort=${encodeURIComponent(sortMode)}`;
+  if (cursor) url += `&cursor=${encodeURIComponent(cursor)}`;
+  if (q) url += `&q=${encodeURIComponent(q)}`;
+
+  $.ajax({
+    type: 'GET',
+    url: url,
+    success: function (res) {
+      if (res.result !== 'success') {
+        handle_ajax_error(null, res.msg || 'Gagal memuat isi koleksi.');
+        return;
+      }
+      if (res.collection) {
+        $('#collection-detail-count').text(res.collection.post_count || 0);
+      }
+      const posts = res.posts || [];
+      window.bookmarksNextCursor = res.next_cursor;
+      window.bookmarksHasMore = Boolean(res.has_more);
+
+      if (!append) $('#post-box').empty();
+      if (!posts.length && !append) {
+        $('#post-box').html(`
+          <div class="text-center py-12 px-6 bg-surface-container-lowest rounded-xl shadow-sm my-2">
+            <span class="material-symbols-outlined text-[44px] text-outline-variant mb-2 block mx-auto">folder_open</span>
+            <h3 class="font-headline-sm text-[17px] font-bold text-on-surface mb-1">Koleksi masih kosong</h3>
+            <p class="font-body-sm text-secondary max-w-sm mx-auto mb-4">Tambahkan postingan ke koleksi ini menggunakan tombol folder pada kartu postingan.</p>
+            <a href="/bookmarks" class="inline-block px-5 py-2 rounded-full bg-primary-container text-on-primary font-label-md text-label-md no-underline">Lihat Semua Bookmark</a>
+          </div>
+        `);
+        $('#load-more-container').addClass('hidden');
+        return;
+      }
+
+      posts.forEach(p => {
+        const $card = $(render_post_card(p, isStitch));
+        $card.append(`
+          <div class="px-space-md pb-space-xs flex justify-end">
+            <button type="button" onclick="remove_post_from_active_collection('${escapeHtml(colId)}', '${escapeHtml(p._id)}')"
+                    class="font-caption text-caption text-on-surface-variant hover:text-error border-0 bg-transparent cursor-pointer flex items-center gap-1">
+              <span class="material-symbols-outlined text-[15px]">folder_off</span>
+              <span>Hapus dari Koleksi</span>
+            </button>
+          </div>
+        `);
+        $('#post-box').append($card);
+      });
+      $('#load-more-container').toggleClass('hidden', !window.bookmarksHasMore);
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal memuat isi koleksi.');
+    },
+    complete: function () {
+      window.bookmarksLoading = false;
+      $('#feed-loading').addClass('hidden');
+    }
+  });
+}
+
+function remove_post_from_active_collection(colId, postId) {
+  $.ajax({
+    type: 'DELETE',
+    url: `/api/bookmark-collections/${encodeURIComponent(colId)}/posts/${encodeURIComponent(postId)}`,
+    success: function (res) {
+      if (res.result === 'success') {
+        $('#collection-detail-count').text(res.post_count || 0);
+        load_bookmark_collections();
+        load_collection_detail_posts('', false);
+      }
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal menghapus postingan dari koleksi.');
+    }
+  });
 }
