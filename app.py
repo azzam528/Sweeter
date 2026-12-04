@@ -2,6 +2,8 @@ import os
 import re
 import uuid
 import json
+import math
+import base64
 import time
 import threading
 import hashlib
@@ -210,7 +212,9 @@ def home():
             algorithms=['HS256']
         )
         user_info = db.users.find_one({'username' : payload.get('id')})
-        return render_template('post.html', user_info=user_info)
+        raw_mode = (user_info.get('feed_mode') or 'following').strip().lower() if user_info else 'following'
+        initial_feed_mode = raw_mode if raw_mode in ('following', 'recommended', 'latest') else 'following'
+        return render_template('post.html', user_info=user_info, initial_feed_mode=initial_feed_mode)
     except jwt.ExpiredSignatureError:
         msg ='your token has expired'
         return redirect(url_for('login', msg=msg))
@@ -1581,6 +1585,7 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
     my_thumbs = set()
     my_bookmarks = set()
     my_collection_map = {}
+    my_feedback_map = {}
     my_reposts = set()
     orig_posts_map = {}
     poll_votes_map = {}
@@ -1668,6 +1673,15 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
                     cid_v = item.get('collection_id')
                     if pid_k and cid_v:
                         my_collection_map.setdefault(pid_k, []).append(cid_v)
+            if hasattr(db, 'feed_feedback'):
+                for fb in db.feed_feedback.find({
+                    'post_id': {'$in': all_query_ids},
+                    'user_id': current_username,
+                }):
+                    pid_k = fb.get('post_id')
+                    ftype = fb.get('feedback_type')
+                    if pid_k and ftype:
+                        my_feedback_map[pid_k] = ftype
             my_reposts = set(db.posts.distinct('original_post_id', {
                 'original_post_id': {'$in': all_query_ids},
                 'post_type': 'repost',
@@ -1715,6 +1729,7 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         post['repost_by_me'] = pid in my_reposts
         post['is_bookmarked'] = pid in my_bookmarks
         post['bookmark_collection_ids'] = my_collection_map.get(pid, [])
+        post['feed_feedback'] = my_feedback_map.get(pid)
         post['is_mine'] = (post.get('username') == current_username)
         post['is_edited'] = bool(post.get('is_edited', False))
         post['images'] = post.get('images') if isinstance(post.get('images'), list) else []
@@ -1775,15 +1790,232 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
     return posts
 
 
+VALID_FEED_MODES = ('following', 'recommended', 'latest')
+VALID_FEED_FEEDBACK_TYPES = ('hide', 'not_interested', 'more_like_this')
+MAX_FEED_TOPICS_COUNT = 30
+MAX_FEED_KEYWORDS_COUNT = 30
+MAX_REDUCED_ACCOUNTS_COUNT = 50
+
+
+def _get_user_feed_preferences(username: str) -> dict:
+    """Mengambil preferensi feed tervalidasi milik pengguna (tidak pernah diekspos secara publik)."""
+    user_doc = db.users.find_one(
+        {'username': username},
+        {'feed_mode': 1, 'preferred_topics': 1, 'muted_topics': 1, 'muted_keywords': 1, 'reduced_accounts': 1, 'feed_preferences_updated_at': 1},
+    ) or {}
+    raw_mode = (user_doc.get('feed_mode') or '').strip().lower()
+    explicit_mode = raw_mode if raw_mode in VALID_FEED_MODES else None
+    return {
+        'feed_mode': explicit_mode or 'following',
+        'explicit_mode': explicit_mode,
+        'preferred_topics': list(user_doc.get('preferred_topics') or []),
+        'muted_topics': list(user_doc.get('muted_topics') or []),
+        'muted_keywords': list(user_doc.get('muted_keywords') or []),
+        'reduced_accounts': list(user_doc.get('reduced_accounts') or []),
+        'updated_at': user_doc.get('feed_preferences_updated_at') or '',
+    }
+
+
+def _get_user_feed_feedback_signals(username: str) -> dict:
+    """Mengumpulkan sinyal feedback pengguna dari db.feed_feedback dalam satu query efisien."""
+    signals = {
+        'hide_ids': set(),
+        'not_interested_ids': set(),
+        'more_like_this_ids': set(),
+        'more_tags': defaultdict(int),
+        'more_authors': defaultdict(int),
+        'less_tags': defaultdict(int),
+        'less_authors': defaultdict(int),
+    }
+    if not username or not hasattr(db, 'feed_feedback'):
+        return signals
+
+    for fb in db.feed_feedback.find({'user_id': username}).sort([('updated_at', -1), ('_id', -1)]).limit(500):
+        pid = fb.get('post_id')
+        ftype = fb.get('feedback_type')
+        author = (fb.get('post_author') or '').strip().lower()
+        tags = fb.get('post_hashtags') if isinstance(fb.get('post_hashtags'), list) else []
+        if not pid or ftype not in VALID_FEED_FEEDBACK_TYPES:
+            continue
+        if ftype == 'hide':
+            signals['hide_ids'].add(pid)
+        elif ftype == 'not_interested':
+            signals['not_interested_ids'].add(pid)
+            if author:
+                signals['less_authors'][author] += 1
+            for t in tags:
+                tl = str(t or '').strip().lower().lstrip('#')
+                if tl:
+                    signals['less_tags'][tl] += 1
+        elif ftype == 'more_like_this':
+            signals['more_like_this_ids'].add(pid)
+            if author:
+                signals['more_authors'][author] += 1
+            for t in tags:
+                tl = str(t or '').strip().lower().lstrip('#')
+                if tl:
+                    signals['more_tags'][tl] += 1
+    return signals
+
+
+def _post_matches_muted_keywords(post_doc: dict, muted_keywords: list) -> bool:
+    if not muted_keywords or not post_doc:
+        return False
+    text = (post_doc.get('comment') or '').lower()
+    if any(kw in text for kw in muted_keywords if kw):
+        return True
+    orig = post_doc.get('original_post')
+    if isinstance(orig, dict):
+        otext = (orig.get('comment') or '').lower()
+        if any(kw in otext for kw in muted_keywords if kw):
+            return True
+    return False
+
+
+def _batch_feed_ranking_engagement(post_ids: list) -> dict:
+    """Batch query jumlah reaksi, komentar, dan repost untuk ranking Recommended tanpa N+1 query."""
+    stats = {pid: {'reactions': 0, 'comments': 0, 'reposts': 0} for pid in post_ids}
+    if not post_ids:
+        return stats
+
+    for coll in (db.likes, db.stars, db.thumbs):
+        for r in coll.find({'post_id': {'$in': post_ids}}, {'post_id': 1}):
+            pid = r.get('post_id')
+            if pid in stats:
+                stats[pid]['reactions'] += 1
+
+    for c in db.comments.find({'post_id': {'$in': post_ids}}, {'post_id': 1}):
+        pid = c.get('post_id')
+        if pid in stats:
+            stats[pid]['comments'] += 1
+
+    for sp in db.posts.find({'original_post_id': {'$in': post_ids}, 'post_type': 'repost'}, {'original_post_id': 1}):
+        pid = sp.get('original_post_id')
+        if pid in stats:
+            stats[pid]['reposts'] += 1
+
+    return stats
+
+
+def _encode_rec_cursor(score: float, date_str: str, pid: str) -> str:
+    raw = json.dumps({'s': round(float(score), 6), 'd': str(date_str), 'id': str(pid)}, separators=(',', ':'))
+    token = base64.urlsafe_b64encode(raw.encode('utf-8')).decode('ascii')
+    return f"rec_{token}"
+
+
+def _decode_rec_cursor(cursor_str: str):
+    if not cursor_str or not cursor_str.startswith('rec_'):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(cursor_str[4:].encode('ascii')).decode('utf-8')
+        data = json.loads(raw)
+        if not isinstance(data, dict) or 's' not in data or 'd' not in data or 'id' not in data:
+            return None
+        return float(data['s']), str(data['d']), str(data['id'])
+    except Exception:
+        return None
+
+
+def _score_recommended_post(post_doc: dict, prefs: dict, signals: dict, following_set: set, eng_stats: dict, now_dt: datetime):
+    """
+    Menghitung skor deterministik & penjelasan transparan untuk mode Recommended:
+    - Sinyal follow (+3.0)
+    - Sinyal topik pilihan (+4.0 per tag, maks +8.0)
+    - Sinyal feedback positif 'more_like_this' (+2.5 tag / +1.5 author)
+    - Penalti feedback 'not_interested' (-12.0 tepat di post ini, -3.0 tag, -2.5 author) & reduced_accounts (-5.0)
+    - Engagement seimbang logaritmik log1p(...) * 1.2 (maks +5.0 agar konten populer tidak memonopoli)
+    - Peluruhan waktu (recency decay +6.0 / (1 + jam/12))
+    Tidak pernah menggunakan DM maupun atribut pribadi sensitif.
+    """
+    pid = str(post_doc['_id'])
+    author = (post_doc.get('username') or '').strip()
+    author_low = author.lower()
+    tags = post_doc.get('hashtags') if isinstance(post_doc.get('hashtags'), list) else extract_hashtags(post_doc.get('comment', ''))
+    tag_set = {str(t or '').strip().lower().lstrip('#') for t in tags if t}
+
+    preferred_set = set(prefs.get('preferred_topics') or [])
+    reduced_set = set(prefs.get('reduced_accounts') or [])
+
+    score = 0.0
+    contributions = []
+
+    # 1. Sinyal akun yang diikuti
+    is_followed = author in following_set
+    if is_followed:
+        score += 3.0
+        contributions.append((3.0, f"Karena Anda mengikuti @{author}"))
+
+    # 2. Sinyal topik pilihan user
+    matched_pref_tags = sorted(tag_set & preferred_set)
+    if matched_pref_tags:
+        topic_pts = min(8.0, 4.0 * len(matched_pref_tags))
+        score += topic_pts
+        contributions.append((topic_pts, f"Berdasarkan topik pilihan Anda: #{matched_pref_tags[0]}"))
+
+    # 3. Sinyal feedback positif ('more_like_this')
+    pos_pts = 0.0
+    pos_tag_match = None
+    for t in sorted(tag_set):
+        if signals['more_tags'].get(t, 0) > 0:
+            pos_pts += 2.5
+            pos_tag_match = pos_tag_match or t
+    if signals['more_authors'].get(author_low, 0) > 0:
+        pos_pts += 1.5
+    if pid in signals['more_like_this_ids']:
+        pos_pts += 2.0
+    if pos_pts > 0:
+        pos_pts = min(6.0, pos_pts)
+        score += pos_pts
+        reason = f"Serupa dengan topik yang Anda sukai (#{pos_tag_match})" if pos_tag_match else "Serupa dengan postingan yang Anda pilih"
+        contributions.append((pos_pts, reason))
+
+    # 4. Sinyal feedback negatif ('not_interested' & reduced_accounts)
+    if pid in signals['not_interested_ids']:
+        score -= 12.0
+    neg_tag_cnt = sum(1 for t in tag_set if signals['less_tags'].get(t, 0) > 0)
+    if neg_tag_cnt:
+        score -= min(6.0, 3.0 * neg_tag_cnt)
+    if signals['less_authors'].get(author_low, 0) > 0:
+        score -= 2.5
+    if author_low in reduced_set:
+        score -= 5.0
+
+    # 5. Engagement seimbang (logarithmic cap supaya satu post viral tidak mendominasi terus-menerus)
+    estats = eng_stats.get(pid) or {'reactions': 0, 'comments': 0, 'reposts': 0}
+    weighted_eng = estats['reactions'] * 1.0 + estats['comments'] * 1.5 + estats['reposts'] * 1.5
+    eng_pts = min(5.0, math.log1p(weighted_eng) * 1.2)
+    score += eng_pts
+    if eng_pts >= 1.5:
+        if is_followed:
+            contributions.append((eng_pts + 0.1, "Populer di antara akun yang Anda ikuti"))
+        else:
+            contributions.append((eng_pts, "Populer dan aktif didiskusikan"))
+
+    # 6. Recency decay
+    post_dt = _parse_iso_dt(post_doc.get('date', ''))
+    hours_age = 12.0
+    if post_dt:
+        if post_dt.tzinfo is None:
+            post_dt = post_dt.replace(tzinfo=timezone.utc)
+        hours_age = max(0.0, (now_dt - post_dt).total_seconds() / 3600.0)
+    recency_pts = 6.0 / (1.0 + (hours_age / 12.0))
+    if hours_age > 72.0:
+        recency_pts -= min(4.0, (hours_age - 72.0) / 72.0)
+    score += recency_pts
+
+    contributions.sort(key=lambda x: x[0], reverse=True)
+    explanation = contributions[0][1] if contributions else "Postingan terbaru di Sweeter"
+    return round(score, 6), explanation
+
+
 @app.route('/get_posts', methods=['GET'])
 def get_posts():
     """
     Endpoint pengambilan feed postingan dengan dukungan:
-    1. Personalized Timeline (Following + Current User) secara default
-    2. Explore / Global feed (tab=explore)
-    3. Profile feed (username_give=<username>)
-    4. Keyset Cursor Pagination (cursor=<last_post_id>, limit=20)
-    5. Batch Aggregation tanpa N+1 query loop
+    1. Mode feed: following | recommended | latest (explore alias) & persistensi feed_mode user
+    2. Profile feed (username_give=<username>)
+    3. Penyaringan sisi server: blokir, mute akun, hidden posts, muted topics, muted keywords, privat, scheduled
+    4. Keyset Cursor Pagination tanpa duplikasi antar halaman
     """
     token_receive = request.cookies.get('mytoken')
     if not token_receive:
@@ -1801,7 +2033,7 @@ def get_posts():
 
     # 1. Parsing & validasi parameter
     username_receive = (request.args.get('username_give') or request.args.get('username') or '').strip()
-    tab = request.args.get('tab', '').lower().strip()
+    raw_tab = (request.args.get('tab') or request.args.get('mode') or '').lower().strip()
     cursor = request.args.get('cursor', '').strip()
     limit_raw = request.args.get('limit', '20').strip()
 
@@ -1812,11 +2044,34 @@ def get_posts():
     except ValueError:
         return jsonify({'result': 'fail', 'msg': 'Invalid limit parameter'}), 400
 
-    # 2. Penentuan filter pengguna (Author Filter) & perlindungan privasi komunitas private
+    # 2. Penentuan filter keamanan, privasi, preferensi konten & feedback user
     visibility_filter = _private_post_visibility_filter(current_username)
     blocked_related = get_all_blocked_relation_usernames(current_username)
     muted_users = set(get_muted_usernames(current_username))
     excluded_authors = blocked_related | muted_users
+
+    prefs = _get_user_feed_preferences(current_username)
+    if raw_tab:
+        tab = raw_tab
+    elif not username_receive and prefs.get('explicit_mode'):
+        tab = prefs['explicit_mode']
+    else:
+        tab = ''
+
+    signals = _get_user_feed_feedback_signals(current_username) if not username_receive else None
+    hidden_ids = list(signals['hide_ids']) if signals else []
+    hidden_oids = [ObjectId(x) for x in hidden_ids if ObjectId.is_valid(x)]
+    muted_topics = prefs.get('muted_topics') or []
+    muted_keywords = prefs.get('muted_keywords') or []
+
+    def _apply_content_controls_to_query(q_dict: dict) -> dict:
+        clauses = [q_dict]
+        if hidden_oids:
+            clauses.append({'_id': {'$nin': hidden_oids}})
+            clauses.append({'original_post_id': {'$nin': hidden_ids}})
+        if muted_topics:
+            clauses.append({'hashtags': {'$nin': muted_topics}})
+        return {'$and': clauses} if len(clauses) > 1 else q_dict
 
     if username_receive:
         # Mode Profil: jika terdapat relasi block, isolasi postingan (jangan tampilkan)
@@ -1830,7 +2085,6 @@ def get_posts():
                 'tab': 'profile'
             }), 200
 
-        # Jika akun author dinonaktifkan (deactivated)
         if is_account_deactivated(username_receive):
             return jsonify({
                 'result': 'success',
@@ -1841,7 +2095,6 @@ def get_posts():
                 'tab': 'profile'
             }), 200
 
-        # Jika akun privat dan bukan milik sendiri dan belum menjadi follower yang disetujui
         if is_private_account(username_receive) and (current_username != username_receive) and not is_following(current_username, username_receive):
             return jsonify({
                 'result': 'success',
@@ -1853,7 +2106,6 @@ def get_posts():
                 'tab': 'profile'
             }), 200
 
-        # Jika melihat profil orang lain (sebagai follower): jangan tampilkan postingan 'private' milik mereka
         if current_username != username_receive:
             query = {
                 '$and': [
@@ -1867,8 +2119,95 @@ def get_posts():
             }
         else:
             query = {'$and': [{'username': username_receive}, visibility_filter]}
-    elif tab in ['following', 'timeline']:
-        # Mode Personalized Timeline: postingan diri sendiri + akun yang diikuti (tanpa yang diblokir, dimute, atau dinonaktifkan)
+
+    elif tab in ('recommended', 'for_you'):
+        # Mode Recommended: kandidat gabungan dari following + publik yang boleh diakses
+        following_users = db.follows.distinct('following', {'follower': current_username})
+        following_set = set(following_users)
+        deactivated_users = set(db.users.distinct('username', {'is_deactivated': True}))
+        suspended_users = set(db.users.distinct('username', {'is_suspended': True}))
+        private_users = set(db.users.distinct('username', {'is_private': True}))
+
+        # Kumpulan author privat yang tetap boleh dilihat karena sudah di-follow
+        allowed_authors_full = [u for u in ([current_username] + following_users) if u not in (excluded_authors | deactivated_users | suspended_users)]
+        public_excluded = excluded_authors | deactivated_users | suspended_users | private_users
+
+        access_or = []
+        if allowed_authors_full:
+            access_or.append({
+                '$and': [
+                    {'username': {'$in': allowed_authors_full}},
+                    {'$or': [
+                        {'username': current_username},
+                        {'privacy': {'$in': ['public', 'followers']}},
+                        {'privacy': {'$exists': False}},
+                    ]},
+                ]
+            })
+        pub_branch = {'$or': [{'privacy': 'public'}, {'privacy': {'$exists': False}}]}
+        if public_excluded:
+            access_or.append({'$and': [{'username': {'$nin': list(public_excluded)}}, pub_branch]})
+        else:
+            access_or.append(pub_branch)
+
+        base_rec_q = {'$and': [{'$or': access_or}, visibility_filter, PUBLISHED_POST_FILTER]}
+        base_rec_q = _apply_content_controls_to_query(base_rec_q)
+
+        # Validasi cursor recommended lebih dulu agar cursor korup ditolak 400
+        rec_cursor_tuple = None
+        if cursor:
+            rec_cursor_tuple = _decode_rec_cursor(cursor)
+            if rec_cursor_tuple is None:
+                return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
+
+        candidates = list(db.posts.find(base_rec_q).sort([('date', -1), ('_id', -1)]).limit(150))
+        if muted_keywords:
+            candidates = [p for p in candidates if not _post_matches_muted_keywords(p, muted_keywords)]
+
+        now_dt = datetime.now(timezone.utc)
+        cand_ids = [str(p['_id']) for p in candidates]
+        eng_stats = _batch_feed_ranking_engagement(cand_ids)
+
+        scored = []
+        reasons_map = {}
+        scores_map = {}
+        for p in candidates:
+            pid = str(p['_id'])
+            sc, reason = _score_recommended_post(p, prefs, signals, following_set, eng_stats, now_dt)
+            p_date = str(p.get('date') or '')
+            key_tuple = (sc, p_date, pid)
+            if rec_cursor_tuple is not None and key_tuple >= rec_cursor_tuple:
+                continue
+            scored.append((key_tuple, p))
+            reasons_map[pid] = reason
+            scores_map[pid] = sc
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        page_pairs = scored[:limit]
+        page_docs = [pair[1] for pair in page_pairs]
+        enriched = enrich_posts_metadata(page_docs, current_username)
+        for ep in enriched:
+            pid = str(ep.get('_id', ''))
+            ep['recommendation_reason'] = reasons_map.get(pid, 'Postingan pilihan untuk Anda')
+            ep['recommendation_score'] = scores_map.get(pid)
+
+        has_more = len(scored) > limit
+        next_cursor = None
+        if has_more and page_pairs:
+            last_tuple = page_pairs[-1][0]
+            next_cursor = _encode_rec_cursor(last_tuple[0], last_tuple[1], last_tuple[2])
+
+        return jsonify({
+            'result': 'success',
+            'msg': 'Successfully fetched recommended posts',
+            'posts': enriched,
+            'next_cursor': next_cursor,
+            'has_more': has_more,
+            'is_private_locked': False,
+            'tab': 'recommended'
+        }), 200
+
+    elif tab in ('following', 'timeline'):
         deactivated_users = set(db.users.distinct('username', {'is_deactivated': True}))
         following_users = db.follows.distinct('following', {'follower': current_username})
         allowed_authors = [u for u in ([current_username] + following_users) if u not in (excluded_authors | deactivated_users)]
@@ -1880,8 +2219,9 @@ def get_posts():
             ]
         }
         query = {'$and': [{'username': {'$in': allowed_authors}}, timeline_privacy_filter, visibility_filter]}
+        query = _apply_content_controls_to_query(query)
     else:
-        # Mode Explore / All / Default: postingan publik (tanpa akun diblokir/dimute, bukan akun privat, bukan followers-only, bukan deactivated)
+        # Mode Latest / Explore / Default
         private_users = set(db.users.distinct('username', {'is_private': True}))
         deactivated_users = set(db.users.distinct('username', {'is_deactivated': True}))
         explore_excluded = excluded_authors | private_users | deactivated_users
@@ -1890,6 +2230,7 @@ def get_posts():
             query = {'$and': [{'username': {'$nin': list(explore_excluded)}}, public_privacy_filter, visibility_filter]}
         else:
             query = {'$and': [public_privacy_filter, visibility_filter]}
+        query = _apply_content_controls_to_query(query)
 
     # Pastikan postingan terjadwal / gagal / dibatalkan tidak pernah bocor ke feed sebelum dipublikasikan
     query = {'$and': [query, PUBLISHED_POST_FILTER]}
@@ -1908,28 +2249,38 @@ def get_posts():
                     {'date': cursor_date, '_id': {'$lt': cursor_id}}
                 ]
             }
-            if query:
-                query = {'$and': [query, pagination_filter]}
-            else:
-                query = pagination_filter
+            query = {'$and': [query, pagination_filter]} if query else pagination_filter
         elif cursor.count('-') >= 2 or cursor.count('.') >= 2:
             pagination_filter = {'date': {'$lt': cursor}}
-            if query:
-                query = {'$and': [query, pagination_filter]}
-            else:
-                query = pagination_filter
+            query = {'$and': [query, pagination_filter]} if query else pagination_filter
         else:
             return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
 
-    # 4. Eksekusi query dengan pengurutan kronologis terbaru (Newest First)
-    posts = list(db.posts.find(query).sort([('date', -1), ('_id', -1)]).limit(limit))
+    # 4. Eksekusi query kronologis dengan filter keyword aman tanpa merusak pagination
+    if not username_receive and muted_keywords:
+        fetch_cap = min(max(limit * 3, 25), 100)
+        scanned = list(db.posts.find(query).sort([('date', -1), ('_id', -1)]).limit(fetch_cap))
+        collected = []
+        last_scanned_id = None
+        for doc in scanned:
+            if len(collected) >= limit + 1:
+                break
+            last_scanned_id = doc['_id']
+            if _post_matches_muted_keywords(doc, muted_keywords):
+                continue
+            collected.append(doc)
+        has_more = len(collected) > limit or (len(scanned) == fetch_cap)
+        posts = collected[:limit]
+        next_cursor = str(posts[-1]['_id']) if (has_more and posts) else (str(last_scanned_id) if (len(scanned) == fetch_cap and last_scanned_id) else None)
+    else:
+        posts = list(db.posts.find(query).sort([('date', -1), ('_id', -1)]).limit(limit))
+        has_more = (len(posts) == limit)
+        next_cursor = str(posts[-1]['_id']) if has_more else None
 
     # 5. Memperkaya metadata postingan tanpa N+1 query loop
     posts = enrich_posts_metadata(posts, current_username, is_profile_view_for=username_receive)
 
-    has_more = (len(posts) == limit)
-    next_cursor = str(posts[-1]['_id']) if has_more else None
-
+    resolved_tab_label = 'profile' if username_receive else (tab or 'explore')
     return jsonify({
         'result': 'success',
         'msg': 'Successfully fetched posts',
@@ -1937,7 +2288,7 @@ def get_posts():
         'next_cursor': next_cursor,
         'has_more': has_more,
         'is_private_locked': False,
-        'tab': tab if not username_receive else 'profile'
+        'tab': resolved_tab_label
     }), 200    
     
     
@@ -3173,6 +3524,9 @@ def change_username():
         db.bookmark_collections.update_many({'owner_id': current_username}, {'$set': {'owner_id': new_username}})
     if hasattr(db, 'bookmark_collection_items'):
         db.bookmark_collection_items.update_many({'owner_id': current_username}, {'$set': {'owner_id': new_username}})
+    if hasattr(db, 'feed_feedback'):
+        db.feed_feedback.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
+        db.feed_feedback.update_many({'post_author': current_username}, {'$set': {'post_author': new_username}})
     db.blocks.update_many({'blocker': current_username}, {'$set': {'blocker': new_username}})
     db.blocks.update_many({'blocked': current_username}, {'$set': {'blocked': new_username}})
     db.mutes.update_many({'muter': current_username}, {'$set': {'muter': new_username}})
@@ -3478,6 +3832,10 @@ def delete_account():
         db.bookmark_collections.delete_many({'owner_id': current_username})
     if hasattr(db, 'bookmark_collection_items'):
         db.bookmark_collection_items.delete_many({'owner_id': current_username})
+    if hasattr(db, 'feed_feedback'):
+        db.feed_feedback.delete_many({'user_id': current_username})
+        if post_ids:
+            db.feed_feedback.delete_many({'post_id': {'$in': post_ids}})
     db.likes.delete_many({'username': current_username})
     db.stars.delete_many({'username': current_username})
     db.thumbs.delete_many({'username': current_username})
@@ -4269,6 +4627,8 @@ def take_moderation_action(report_id):
             db.bookmarks.delete_many({'post_id': target_id})
             if hasattr(db, 'bookmark_collection_items'):
                 db.bookmark_collection_items.delete_many({'post_id': target_id})
+            if hasattr(db, 'feed_feedback'):
+                db.feed_feedback.delete_many({'post_id': target_id})
             db.likes.delete_many({'post_id': target_id})
             db.stars.delete_many({'post_id': target_id})
             db.thumbs.delete_many({'post_id': target_id})
@@ -5021,6 +5381,8 @@ def delete_post_endpoint(post_id=None):
     db.bookmarks.delete_many({'post_id': target_pid})
     if hasattr(db, 'bookmark_collection_items'):
         db.bookmark_collection_items.delete_many({'post_id': target_pid})
+    if hasattr(db, 'feed_feedback'):
+        db.feed_feedback.delete_many({'post_id': target_pid})
     db.likes.delete_many({'post_id': target_pid})
     db.stars.delete_many({'post_id': target_pid})
     db.thumbs.delete_many({'post_id': target_pid})
@@ -6822,6 +7184,8 @@ def delete_community_api(identifier):
         db.bookmarks.delete_many({'post_id': pid_str})
         if hasattr(db, 'bookmark_collection_items'):
             db.bookmark_collection_items.delete_many({'post_id': pid_str})
+        if hasattr(db, 'feed_feedback'):
+            db.feed_feedback.delete_many({'post_id': pid_str})
         db.likes.delete_many({'post_id': pid_str})
         db.stars.delete_many({'post_id': pid_str})
         db.thumbs.delete_many({'post_id': pid_str})
@@ -11059,6 +11423,366 @@ def get_bookmark_collection_posts_api(collection_id):
         'total_count': total_count,
         'has_more': has_more,
         'next_cursor': next_cursor,
+    }), 200
+
+
+# ==========================================
+# FEED PERSONALIZATION & CONTENT CONTROLS SUBSYSTEM
+# ==========================================
+
+_TOPIC_RE = re.compile(r'^[a-z0-9_]{1,50}$')
+
+
+def _normalize_topics_list(raw_val, field_label: str) -> list:
+    if raw_val is None:
+        return []
+    if not isinstance(raw_val, list):
+        raise ValueError(f'{field_label} harus berupa array string.')
+    if len(raw_val) > MAX_FEED_TOPICS_COUNT:
+        raise ValueError(f'{field_label} maksimal {MAX_FEED_TOPICS_COUNT} topik.')
+    seen = set()
+    cleaned = []
+    for item in raw_val:
+        if not isinstance(item, str):
+            raise ValueError(f'Item pada {field_label} harus berupa teks.')
+        tag = item.strip().lstrip('#').lower()
+        if not tag:
+            continue
+        if not _TOPIC_RE.match(tag):
+            raise ValueError(f'Topik "{item}" tidak valid (gunakan 1-50 huruf, angka, atau underscore).')
+        if tag not in seen:
+            seen.add(tag)
+            cleaned.append(tag)
+    return cleaned
+
+
+def _normalize_keywords_list(raw_val) -> list:
+    if raw_val is None:
+        return []
+    if not isinstance(raw_val, list):
+        raise ValueError('muted_keywords harus berupa array string.')
+    if len(raw_val) > MAX_FEED_KEYWORDS_COUNT:
+        raise ValueError(f'Kata kunci dibisukan maksimal {MAX_FEED_KEYWORDS_COUNT} item.')
+    seen = set()
+    cleaned = []
+    for item in raw_val:
+        if not isinstance(item, str):
+            raise ValueError('Setiap kata kunci harus berupa teks.')
+        kw = re.sub(r'\s+', ' ', item).strip().lower()
+        if not kw:
+            continue
+        if len(kw) < 2 or len(kw) > 60:
+            raise ValueError('Setiap kata kunci dibisukan harus 2-60 karakter.')
+        if kw not in seen:
+            seen.add(kw)
+            cleaned.append(kw)
+    return cleaned
+
+
+def _normalize_reduced_accounts(raw_val) -> list:
+    if raw_val is None:
+        return []
+    if not isinstance(raw_val, list):
+        raise ValueError('reduced_accounts harus berupa array username.')
+    if len(raw_val) > MAX_REDUCED_ACCOUNTS_COUNT:
+        raise ValueError(f'Daftar akun yang dikurangi maksimal {MAX_REDUCED_ACCOUNTS_COUNT} akun.')
+    seen = set()
+    cleaned = []
+    for item in raw_val:
+        if not isinstance(item, str):
+            raise ValueError('Username pada reduced_accounts harus berupa teks.')
+        uname = item.strip().lstrip('@').lower()
+        if not uname:
+            continue
+        if not re.match(r'^[a-z0-9_]{3,30}$', uname):
+            raise ValueError(f'Username "{item}" tidak valid.')
+        if uname not in seen:
+            seen.add(uname)
+            cleaned.append(uname)
+    return cleaned
+
+
+def _build_feed_preferences_payload(username: str) -> dict:
+    prefs = _get_user_feed_preferences(username)
+    hidden_cnt = db.feed_feedback.count_documents({'user_id': username, 'feedback_type': 'hide'}) if hasattr(db, 'feed_feedback') else 0
+    not_int_cnt = db.feed_feedback.count_documents({'user_id': username, 'feedback_type': 'not_interested'}) if hasattr(db, 'feed_feedback') else 0
+    more_cnt = db.feed_feedback.count_documents({'user_id': username, 'feedback_type': 'more_like_this'}) if hasattr(db, 'feed_feedback') else 0
+    return {
+        'feed_mode': prefs['feed_mode'],
+        'preferred_topics': prefs['preferred_topics'],
+        'muted_topics': prefs['muted_topics'],
+        'muted_keywords': prefs['muted_keywords'],
+        'reduced_accounts': prefs['reduced_accounts'],
+        'updated_at': prefs['updated_at'],
+        'hidden_posts_count': int(hidden_cnt),
+        'feedback_counts': {
+            'hide': int(hidden_cnt),
+            'not_interested': int(not_int_cnt),
+            'more_like_this': int(more_cnt),
+        },
+    }
+
+
+@app.route('/api/feed/preferences', methods=['GET'])
+def get_feed_preferences_api():
+    """Mengambil preferensi personalisasi feed privat milik pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    return jsonify({
+        'result': 'success',
+        'preferences': _build_feed_preferences_payload(current_username),
+    }), 200
+
+
+@app.route('/api/feed/preferences', methods=['PUT', 'POST'])
+def update_feed_preferences_api():
+    """Memperbarui atau mereset preferensi feed pengguna (tervalidasi sisi server)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    json_body = request.get_json(silent=True) if request.is_json else None
+    data = json_body if isinstance(json_body, dict) else (request.form.to_dict(flat=True) if request.form else {})
+
+    if data.get('reset') is True or str(data.get('reset') or '').lower() == 'true' or request.args.get('reset') == '1':
+        now_iso = datetime.now(timezone.utc).isoformat()
+        db.users.update_one(
+            {'username': current_username},
+            {'$set': {
+                'feed_mode': 'following',
+                'preferred_topics': [],
+                'muted_topics': [],
+                'muted_keywords': [],
+                'reduced_accounts': [],
+                'feed_preferences_updated_at': now_iso,
+            }},
+        )
+        if data.get('clear_feedback') is True and hasattr(db, 'feed_feedback'):
+            db.feed_feedback.delete_many({'user_id': current_username})
+        return jsonify({
+            'result': 'success',
+            'msg': 'Preferensi feed telah direset ke pengaturan awal.',
+            'preferences': _build_feed_preferences_payload(current_username),
+        }), 200
+
+    updates = {}
+    if 'feed_mode' in data:
+        mode = str(data.get('feed_mode') or '').strip().lower()
+        if mode not in VALID_FEED_MODES:
+            return jsonify({'result': 'fail', 'msg': 'Mode feed tidak valid. Pilih: following, recommended, atau latest.'}), 400
+        updates['feed_mode'] = mode
+
+    try:
+        if 'preferred_topics' in data:
+            updates['preferred_topics'] = _normalize_topics_list(data.get('preferred_topics'), 'preferred_topics')
+        if 'muted_topics' in data:
+            updates['muted_topics'] = _normalize_topics_list(data.get('muted_topics'), 'muted_topics')
+        if 'muted_keywords' in data:
+            updates['muted_keywords'] = _normalize_keywords_list(data.get('muted_keywords'))
+        if 'reduced_accounts' in data:
+            updates['reduced_accounts'] = _normalize_reduced_accounts(data.get('reduced_accounts'))
+    except ValueError as err:
+        return jsonify({'result': 'fail', 'msg': str(err)}), 400
+
+    if not updates:
+        return jsonify({'result': 'fail', 'msg': 'Tidak ada preferensi valid untuk diperbarui.'}), 400
+
+    updates['feed_preferences_updated_at'] = datetime.now(timezone.utc).isoformat()
+    db.users.update_one({'username': current_username}, {'$set': updates})
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Preferensi feed berhasil disimpan.',
+        'preferences': _build_feed_preferences_payload(current_username),
+    }), 200
+
+
+@app.route('/api/feed/preferences/reset', methods=['POST'])
+def reset_feed_preferences_api():
+    """Mengembalikan preferensi personalisasi feed pengguna ke default."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    json_body = request.get_json(silent=True) if request.is_json else {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db.users.update_one(
+        {'username': current_username},
+        {'$set': {
+            'feed_mode': 'following',
+            'preferred_topics': [],
+            'muted_topics': [],
+            'muted_keywords': [],
+            'reduced_accounts': [],
+            'feed_preferences_updated_at': now_iso,
+        }},
+    )
+    if (json_body or {}).get('clear_feedback') is True and hasattr(db, 'feed_feedback'):
+        db.feed_feedback.delete_many({'user_id': current_username})
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Preferensi personalisasi feed berhasil direset.',
+        'preferences': _build_feed_preferences_payload(current_username),
+    }), 200
+
+
+@app.route('/api/feed/posts/<post_id>/feedback', methods=['POST'])
+def submit_post_feed_feedback_api(post_id):
+    """Mencatat feedback level postingan ('hide', 'not_interested', 'more_like_this') secara idempotent."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+    if not _user_can_access_post(post_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki akses ke postingan ini.'}), 403
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    raw_type = (
+        (json_body.get('feedback_type') or json_body.get('type'))
+        if json_body is not None else
+        (request.form.get('feedback_type') or request.form.get('type'))
+    )
+    ftype = str(raw_type or '').strip().lower()
+    if ftype not in VALID_FEED_FEEDBACK_TYPES:
+        return jsonify({'result': 'fail', 'msg': 'Tipe feedback tidak valid. Pilih: hide, not_interested, atau more_like_this.'}), 400
+
+    tags = post_doc.get('hashtags') if isinstance(post_doc.get('hashtags'), list) else extract_hashtags(post_doc.get('comment', ''))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    pid = str(post_doc['_id'])
+
+    try:
+        db.feed_feedback.update_one(
+            {'user_id': current_username, 'post_id': pid},
+            {
+                '$set': {
+                    'feedback_type': ftype,
+                    'post_author': post_doc.get('username', ''),
+                    'post_hashtags': tags,
+                    'updated_at': now_iso,
+                },
+                '$setOnInsert': {
+                    'user_id': current_username,
+                    'post_id': pid,
+                    'created_at': now_iso,
+                },
+            },
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        db.feed_feedback.update_one(
+            {'user_id': current_username, 'post_id': pid},
+            {'$set': {'feedback_type': ftype, 'updated_at': now_iso}},
+        )
+
+    return jsonify({
+        'result': 'success',
+        'msg': 'Feedback postingan disimpan.',
+        'post_id': pid,
+        'feedback_type': ftype,
+        'hidden': ftype == 'hide',
+    }), 200
+
+
+@app.route('/api/feed/posts/<post_id>/feedback', methods=['DELETE'])
+def remove_post_feed_feedback_api(post_id):
+    """Membatalkan (Undo) feedback postingan milik pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    res = db.feed_feedback.delete_one({'user_id': current_username, 'post_id': str(post_id)})
+    return jsonify({
+        'result': 'success',
+        'msg': 'Feedback postingan dibatalkan.',
+        'post_id': str(post_id),
+        'removed': getattr(res, 'deleted_count', 0) > 0,
+    }), 200
+
+
+@app.route('/api/feed/hidden-posts', methods=['GET'])
+def list_hidden_feed_posts_api():
+    """Mengambil daftar postingan yang disembunyikan oleh pengguna aktif untuk ditinjau/dipulihkan."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not hasattr(db, 'feed_feedback'):
+        return jsonify({'result': 'success', 'hidden_posts': [], 'total': 0}), 200
+
+    fb_docs = list(db.feed_feedback.find({
+        'user_id': current_username,
+        'feedback_type': 'hide',
+    }).sort([('updated_at', -1), ('_id', -1)]).limit(50))
+
+    post_oids = [ObjectId(fb['post_id']) for fb in fb_docs if ObjectId.is_valid(fb.get('post_id', ''))]
+    posts_map = {str(p['_id']): p for p in db.posts.find({'_id': {'$in': post_oids}})}
+
+    items = []
+    stale_fb_ids = []
+    for fb in fb_docs:
+        pid = fb.get('post_id')
+        pdoc = posts_map.get(pid)
+        if not pdoc:
+            stale_fb_ids.append(fb['_id'])
+            continue
+        accessible = _user_can_access_post(pdoc, current_username)
+        items.append({
+            'post_id': pid,
+            'author': pdoc.get('username') if accessible else fb.get('post_author', ''),
+            'snippet': ((pdoc.get('comment') or '')[:120] if accessible else 'Postingan saat ini tidak tersedia (privat/diblokir).'),
+            'hidden_at': fb.get('updated_at') or fb.get('created_at', ''),
+            'accessible': accessible,
+        })
+
+    if stale_fb_ids:
+        db.feed_feedback.delete_many({'_id': {'$in': stale_fb_ids}})
+
+    return jsonify({
+        'result': 'success',
+        'hidden_posts': items,
+        'total': len(items),
+    }), 200
+
+
+@app.route('/api/feed/hidden-posts/<post_id>', methods=['DELETE'])
+def unhide_feed_post_api(post_id):
+    """Memulihkan satu postingan yang sebelumnya disembunyikan oleh pengguna aktif."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    res = db.feed_feedback.delete_one({
+        'user_id': current_username,
+        'post_id': str(post_id),
+        'feedback_type': 'hide',
+    })
+    return jsonify({
+        'result': 'success',
+        'msg': 'Postingan dikembalikan ke feed Anda.',
+        'post_id': str(post_id),
+        'restored': getattr(res, 'deleted_count', 0) > 0,
     }), 200
 
 

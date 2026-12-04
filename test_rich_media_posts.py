@@ -75,6 +75,12 @@ def _match_filter(doc, filt):
                             return False
                     elif cur not in operand:
                         return False
+                elif op == "$nin":
+                    if isinstance(cur, list):
+                        if any(x in operand for x in cur):
+                            return False
+                    elif cur in operand:
+                        return False
                 elif op == "$ne":
                     if isinstance(cur, list) and not isinstance(operand, list):
                         if operand in cur:
@@ -335,6 +341,7 @@ class _MockDB:
         self.daily_analytics = _MockCollection()
         self.bookmark_collections = _MockCollection()
         self.bookmark_collection_items = _MockCollection()
+        self.feed_feedback = _MockCollection()
 
 
 def run_tests(use_mock_db=False):

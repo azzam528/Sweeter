@@ -153,6 +153,9 @@
           <button class="settings-tab-btn flex-1 py-2 px-3 rounded-lg font-label-md text-label-md transition-all text-secondary hover:text-on-surface hover:bg-surface-container-low border-0 cursor-pointer whitespace-nowrap" data-tab="tab-security">
             Keamanan
           </button>
+          <button class="settings-tab-btn flex-1 py-2 px-3 rounded-lg font-label-md text-label-md transition-all text-secondary hover:text-on-surface hover:bg-surface-container-low border-0 cursor-pointer whitespace-nowrap" data-tab="tab-feed">
+            Personalisasi Feed
+          </button>
           <button class="settings-tab-btn flex-1 py-2 px-3 rounded-lg font-label-md text-label-md transition-all text-secondary hover:text-on-surface hover:bg-surface-container-low border-0 cursor-pointer whitespace-nowrap" data-tab="tab-management">
             Manajemen Akun
           </button>
@@ -443,6 +446,88 @@
 
       </section>
 
+      <!-- ============================================== -->
+      <!-- TAB: PERSONALISASI FEED & KONTROL KONTEN      -->
+      <!-- ============================================== -->
+      <section id="tab-feed" class="settings-tab-pane hidden flex flex-col gap-6">
+        <div class="bg-surface-container-lowest rounded-2xl p-6 shadow-sm border border-outline-variant/30">
+          <h2 class="font-headline-sm text-[18px] font-bold text-on-surface mb-1 flex items-center gap-2">
+            <span class="material-symbols-outlined text-[20px] text-primary">tune</span>
+            Mode &amp; Preferensi Feed
+          </h2>
+          <p class="font-body-sm text-secondary mb-4">
+            Atur bagaimana beranda Sweeter menampilkan kiriman Anda. Preferensi bersifat privat dan hanya memengaruhi tampilan feed Anda.
+          </p>
+
+          <form id="form-feed-preferences" class="flex flex-col gap-4">
+            <div>
+              <label class="font-label-md text-label-md text-on-surface-variant block mb-1" for="select-default-feed-mode">Mode Feed Default</label>
+              <select id="select-default-feed-mode" class="w-full bg-surface-container-low rounded-xl px-4 py-2.5 font-body-md text-body-md text-on-surface border border-outline-variant">
+                <option value="following">Following — Kiriman akun yang Anda ikuti (kronologis)</option>
+                <option value="recommended">Recommended — Peringkat transparan sesuai topik &amp; interaksi</option>
+                <option value="latest">Latest — Semua kiriman publik terbaru (kronologis)</option>
+              </select>
+            </div>
+
+            <div>
+              <label class="font-label-md text-label-md text-on-surface-variant block mb-1" for="input-preferred-topics">Topik / Hashtag Pilihan (dipisahkan koma)</label>
+              <input id="input-preferred-topics" type="text" placeholder="mis. python, devops, uiux"
+                     class="w-full bg-surface-container-low rounded-xl px-4 py-2.5 font-body-md text-body-md text-on-surface border border-outline-variant"/>
+              <span class="font-caption text-caption text-outline">Meningkatkan relevansi kiriman bertag tersebut pada mode Recommended (maks. 30 topik).</span>
+            </div>
+
+            <div>
+              <label class="font-label-md text-label-md text-on-surface-variant block mb-1" for="input-muted-topics">Topik / Hashtag yang Disembunyikan (dipisahkan koma)</label>
+              <input id="input-muted-topics" type="text" placeholder="mis. spoiler, promo"
+                     class="w-full bg-surface-container-low rounded-xl px-4 py-2.5 font-body-md text-body-md text-on-surface border border-outline-variant"/>
+              <span class="font-caption text-caption text-outline">Kiriman dengan hashtag ini akan disaring dari feed beranda Anda (maks. 30 topik).</span>
+            </div>
+
+            <div>
+              <label class="font-label-md text-label-md text-on-surface-variant block mb-1" for="input-muted-keywords">Kata Kunci yang Disembunyikan (dipisahkan koma)</label>
+              <input id="input-muted-keywords" type="text" placeholder="mis. giveaway, spam"
+                     class="w-full bg-surface-container-low rounded-xl px-4 py-2.5 font-body-md text-body-md text-on-surface border border-outline-variant"/>
+              <span class="font-caption text-caption text-outline">Sembunyikan kiriman beranda yang mengandung kata atau frasa ini (2-60 karakter, maks. 30 item).</span>
+            </div>
+
+            <div>
+              <label class="font-label-md text-label-md text-on-surface-variant block mb-1" for="input-reduced-accounts">Kurangi Konten dari Akun Tertentu (dipisahkan koma)</label>
+              <input id="input-reduced-accounts" type="text" placeholder="mis. @username1, @username2"
+                     class="w-full bg-surface-container-low rounded-xl px-4 py-2.5 font-body-md text-body-md text-on-surface border border-outline-variant"/>
+              <span class="font-caption text-caption text-outline">Menurunkan peringkat akun ini di mode Recommended tanpa memblokir atau memutus follow.</span>
+            </div>
+
+            <div class="flex items-center justify-between flex-wrap gap-3 pt-2">
+              <button type="button" onclick="reset_feed_preferences_ui()" id="btn-reset-feed-prefs"
+                      class="px-4 py-2 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border border-outline-variant/60 cursor-pointer">
+                Reset Personalisasi Feed
+              </button>
+              <button type="submit" id="btn-save-feed-prefs"
+                      class="px-6 py-2.5 rounded-full bg-primary-container text-on-primary hover:bg-primary font-label-md text-label-md transition-all shadow-sm border-0 cursor-pointer">
+                Simpan Preferensi Feed
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Postingan yang Disembunyikan -->
+        <div class="bg-surface-container-lowest rounded-2xl p-6 shadow-sm border border-outline-variant/30">
+          <div class="flex items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 class="font-headline-sm text-[18px] font-bold text-on-surface m-0 flex items-center gap-2">
+                <span class="material-symbols-outlined text-[20px] text-primary">visibility_off</span>
+                Postingan yang Disembunyikan
+              </h2>
+              <p class="font-caption text-caption text-on-surface-variant m-0">Pulihkan kiriman jika ingin melihatnya kembali di feed beranda.</p>
+            </div>
+            <button type="button" onclick="load_hidden_feed_posts_ui()" class="px-3 py-1 rounded-full bg-surface-container text-on-surface font-caption text-caption border-0 cursor-pointer">Muat Ulang</button>
+          </div>
+          <div id="hidden-posts-list" class="flex flex-col gap-2">
+            <p class="font-caption text-caption text-outline m-0">Memuat daftar postingan tersembunyi…</p>
+          </div>
+        </div>
+      </section>
+
     </main>
   </div>
 </div>
@@ -534,6 +619,9 @@
 
     if (tabId === 'tab-privacy') {
       load_follow_requests();
+    } else if (tabId === 'tab-feed') {
+      load_feed_preferences_ui();
+      load_hidden_feed_posts_ui();
     }
   });
 
@@ -848,9 +936,17 @@
     });
   }
 
-  // Load requests on initial page load if privacy tab is active or as prefetch
+  // Load requests on initial page load and open requested ?tab= query param
   $(document).ready(function () {
     load_follow_requests();
+    const urlParams = new URLSearchParams(window.location.search);
+    const reqTab = urlParams.get('tab');
+    if (reqTab) {
+      const $tabBtn = $(`.settings-tab-btn[data-tab="${reqTab}"]`);
+      if ($tabBtn.length) {
+        $tabBtn.trigger('click');
+      }
+    }
   });
 </script>
 

@@ -301,23 +301,36 @@
           <!-- Sticky Feed Header -->
           <section
             class="sticky top-16 z-20 backdrop-blur-md bg-surface/90 px-space-md py-space-sm mb-space-md border-b border-surface-container/60">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-space-lg" id="feed-tabs">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-space-lg overflow-x-auto no-scrollbar" id="feed-tabs">
                 <button id="tab-following"
-                  class="feed-tab relative pb-space-xs font-label-md text-label-md text-primary font-bold cursor-pointer border-0 bg-transparent transition-colors"
+                  class="feed-tab relative pb-space-xs font-label-md text-label-md {% if initial_feed_mode == 'following' or not initial_feed_mode %}text-primary font-bold{% else %}text-on-surface-variant font-medium hover:text-on-surface{% endif %} cursor-pointer border-0 bg-transparent transition-colors whitespace-nowrap"
                   data-tab="following" onclick="switch_feed_tab('following')">
                   <span>Following</span>
                   <span
-                    class="tab-indicator absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
+                    class="tab-indicator {% if initial_feed_mode and initial_feed_mode != 'following' %}hidden{% endif %} absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
                 </button>
-                <button id="tab-explore"
-                  class="feed-tab relative pb-space-xs font-label-md text-label-md text-on-surface-variant hover:text-on-surface cursor-pointer border-0 bg-transparent transition-colors"
-                  data-tab="explore" onclick="switch_feed_tab('explore')">
-                  <span>Explore</span>
+                <button id="tab-recommended"
+                  class="feed-tab relative pb-space-xs font-label-md text-label-md {% if initial_feed_mode == 'recommended' %}text-primary font-bold{% else %}text-on-surface-variant font-medium hover:text-on-surface{% endif %} cursor-pointer border-0 bg-transparent transition-colors whitespace-nowrap"
+                  data-tab="recommended" onclick="switch_feed_tab('recommended')">
+                  <span>Recommended</span>
                   <span
-                    class="tab-indicator hidden absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
+                    class="tab-indicator {% if initial_feed_mode != 'recommended' %}hidden{% endif %} absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
+                </button>
+                <button id="tab-latest"
+                  class="feed-tab relative pb-space-xs font-label-md text-label-md {% if initial_feed_mode == 'latest' %}text-primary font-bold{% else %}text-on-surface-variant font-medium hover:text-on-surface{% endif %} cursor-pointer border-0 bg-transparent transition-colors whitespace-nowrap"
+                  data-tab="latest" onclick="switch_feed_tab('latest')">
+                  <span>Latest</span>
+                  <span
+                    class="tab-indicator {% if initial_feed_mode != 'latest' %}hidden{% endif %} absolute bottom-0 left-0 right-0 h-[2.5px] bg-primary-container rounded-full"></span>
                 </button>
               </div>
+              <a href="/settings?tab=tab-feed" id="feed-personalize-link"
+                 class="px-3 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface-variant hover:text-primary font-label-sm text-label-sm no-underline flex items-center gap-1 shrink-0 transition-colors"
+                 title="Atur topik, kata kunci tersembunyi, dan mode feed default">
+                <span class="material-symbols-outlined text-[16px]">tune</span>
+                <span class="hidden sm:inline">Personalize</span>
+              </a>
             </div>
           </section>
 
@@ -591,8 +604,10 @@
   <script>
     $(document).ready(function () {
 
-      // Load personalized timeline posts on initial load
-      get_posts('', 'following', '', false);
+      // Load user's persisted feed mode on initial load
+      const initialFeedMode = "{{ initial_feed_mode | default('following') | e }}";
+      window.currentFeedTab = initialFeedMode || 'following';
+      get_posts('', window.currentFeedTab, '', false);
 
       // Initialize rich media composer (image preview & upload)
       init_rich_post_composer();

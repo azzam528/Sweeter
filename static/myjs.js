@@ -191,7 +191,10 @@ window.feedLoading = false;
 window.currentProfileUsername = '';
 
 function switch_feed_tab(targetTab) {
-  if (targetTab !== 'following' && targetTab !== 'explore') {
+  if (targetTab === 'explore') {
+    targetTab = 'latest';
+  }
+  if (targetTab !== 'following' && targetTab !== 'recommended' && targetTab !== 'latest') {
     targetTab = 'following';
   }
   window.currentFeedTab = targetTab;
@@ -202,8 +205,19 @@ function switch_feed_tab(targetTab) {
   $('.feed-tab .tab-indicator').addClass('hidden');
 
   let $activeBtn = $(`#tab-${targetTab}`);
+  if (!$activeBtn.length && targetTab === 'latest') {
+    $activeBtn = $('#tab-explore');
+  }
   $activeBtn.removeClass('text-on-surface-variant font-medium').addClass('text-primary font-bold');
   $activeBtn.find('.tab-indicator').removeClass('hidden');
+
+  // Persist user's selected feed mode quietly on the server
+  $.ajax({
+    type: 'PUT',
+    url: '/api/feed/preferences',
+    contentType: 'application/json',
+    data: JSON.stringify({ feed_mode: targetTab }),
+  });
 
   get_posts('', targetTab, '', false);
 }
@@ -427,8 +441,21 @@ function render_post_card(post, isStitch) {
           </button>
         </div>`;
       } else {
+        const curFb = post['feed_feedback'] || '';
         owner_actions = `
-        <div class="flex items-center gap-space-xs text-on-surface-variant">
+        <div class="flex items-center gap-0.5 text-on-surface-variant">
+          <button type="button" onclick="toggle_feed_feedback('${target_post_id}', 'more_like_this')" id="fb-more-${target_post_id}"
+                  class="p-1 rounded-full hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer ${curFb === 'more_like_this' ? 'text-primary font-bold' : 'text-on-surface-variant hover:text-primary'}" title="Lihat lebih banyak seperti ini" aria-label="more like this">
+            <span class="material-symbols-outlined text-[17px]">thumb_up</span>
+          </button>
+          <button type="button" onclick="toggle_feed_feedback('${target_post_id}', 'not_interested')" id="fb-less-${target_post_id}"
+                  class="p-1 rounded-full hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer ${curFb === 'not_interested' ? 'text-error font-bold' : 'text-on-surface-variant hover:text-error'}" title="Tidak tertarik" aria-label="not interested">
+            <span class="material-symbols-outlined text-[17px]">thumb_down</span>
+          </button>
+          <button type="button" onclick="submit_feed_feedback('${target_post_id}', 'hide')" id="fb-hide-${target_post_id}"
+                  class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-error border-0 bg-transparent cursor-pointer" title="Sembunyikan postingan ini" aria-label="hide post">
+            <span class="material-symbols-outlined text-[17px]">visibility_off</span>
+          </button>
           <button type="button" onclick="open_report_modal('post', '${target_post_id}', '${username_escaped}')" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-primary border-0 bg-transparent cursor-pointer" title="Laporkan Postingan">
             <span class="material-symbols-outlined text-[18px]">flag</span>
           </button>
@@ -436,8 +463,13 @@ function render_post_card(post, isStitch) {
       }
     }
 
+    const rec_banner_stitch = post['recommendation_reason']
+      ? `<div class="flex items-center gap-1.5 text-primary/90 font-caption text-caption mb-2 pb-1 border-b border-surface-container-high/40"><span class="material-symbols-outlined text-[14px]">auto_awesome</span><span>${escapeHtml(post['recommendation_reason'])}</span></div>`
+      : '';
+
     return `
     <article class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm transition-all hover:shadow-md mb-space-md" id="${post['_id']}" data-post-analytics-id="${escapeHtml(target_post_id)}">
+      ${rec_banner_stitch}
       ${repost_banner_stitch}
       <!-- Post Header -->
       <div class="flex items-center justify-between mb-space-sm">
@@ -7609,3 +7641,218 @@ function remove_post_from_active_collection(colId, postId) {
     }
   });
 }
+
+// ==========================================
+// FEED PERSONALIZATION, FEEDBACK & CONTROLS
+// ==========================================
+
+window.hiddenPostRestoreCache = {};
+
+function toggle_feed_feedback(postId, feedbackType) {
+  if (!postId) return;
+  const cached = window.postsCache ? window.postsCache[postId] : null;
+  if (cached && cached.feed_feedback === feedbackType) {
+    undo_feed_feedback(postId);
+    return;
+  }
+  submit_feed_feedback(postId, feedbackType);
+}
+
+function submit_feed_feedback(postId, feedbackType) {
+  if (!postId || !feedbackType) return;
+  $.ajax({
+    type: 'POST',
+    url: `/api/feed/posts/${encodeURIComponent(postId)}/feedback`,
+    contentType: 'application/json',
+    data: JSON.stringify({ feedback_type: feedbackType }),
+    success: function (res) {
+      if (res.result !== 'success') return;
+      if (window.postsCache && window.postsCache[postId]) {
+        window.postsCache[postId].feed_feedback = feedbackType;
+      }
+      if (feedbackType === 'hide') {
+        const $card = $(`#${postId}`);
+        if ($card.length) {
+          window.hiddenPostRestoreCache[postId] = $card.prop('outerHTML');
+          $card.replaceWith(`
+            <div id="hidden-placeholder-${escapeHtml(postId)}" class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm border border-outline-variant/30 mb-space-md flex items-center justify-between gap-3 flex-wrap">
+              <div class="flex items-center gap-2 text-on-surface-variant font-body-sm text-body-sm">
+                <span class="material-symbols-outlined text-[18px]">visibility_off</span>
+                <span>Postingan disembunyikan dari feed Anda.</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <a href="/settings?tab=tab-feed" class="font-caption text-caption text-primary hover:underline no-underline">Pengaturan Feed</a>
+                <button type="button" onclick="undo_feed_feedback('${escapeHtml(postId)}')" class="px-3.5 py-1 rounded-full bg-secondary-container hover:bg-primary-fixed text-on-secondary-container font-label-sm text-label-sm border-0 cursor-pointer">Urungkan</button>
+              </div>
+            </div>
+          `);
+        }
+      } else {
+        $(`#fb-more-${postId}`).toggleClass('text-primary font-bold', feedbackType === 'more_like_this').toggleClass('text-on-surface-variant', feedbackType !== 'more_like_this');
+        $(`#fb-less-${postId}`).toggleClass('text-error font-bold', feedbackType === 'not_interested').toggleClass('text-on-surface-variant', feedbackType !== 'not_interested');
+      }
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal menyimpan feedback feed.');
+    }
+  });
+}
+
+function undo_feed_feedback(postId) {
+  if (!postId) return;
+  $.ajax({
+    type: 'DELETE',
+    url: `/api/feed/posts/${encodeURIComponent(postId)}/feedback`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      if (window.postsCache && window.postsCache[postId]) {
+        window.postsCache[postId].feed_feedback = null;
+      }
+      const $placeholder = $(`#hidden-placeholder-${postId}`);
+      if ($placeholder.length) {
+        if (window.hiddenPostRestoreCache[postId]) {
+          $placeholder.replaceWith(window.hiddenPostRestoreCache[postId]);
+          delete window.hiddenPostRestoreCache[postId];
+        } else {
+          $placeholder.remove();
+        }
+      }
+      $(`#fb-more-${postId}`).removeClass('text-primary font-bold').addClass('text-on-surface-variant');
+      $(`#fb-less-${postId}`).removeClass('text-error font-bold').addClass('text-on-surface-variant');
+    },
+    error: function (xhr) {
+      handle_ajax_error(xhr, 'Gagal membatalkan feedback.');
+    }
+  });
+}
+
+function _parse_csv_list(rawVal) {
+  return String(rawVal || '').split(',').map(x => x.trim()).filter(Boolean);
+}
+
+function load_feed_preferences_ui() {
+  if (!$('#form-feed-preferences').length) return;
+  $.ajax({
+    type: 'GET',
+    url: '/api/feed/preferences',
+    success: function (res) {
+      if (res.result === 'success' && res.preferences) {
+        const p = res.preferences;
+        $('#select-default-feed-mode').val(p.feed_mode || 'following');
+        $('#input-preferred-topics').val((p.preferred_topics || []).join(', '));
+        $('#input-muted-topics').val((p.muted_topics || []).join(', '));
+        $('#input-muted-keywords').val((p.muted_keywords || []).join(', '));
+        $('#input-reduced-accounts').val((p.reduced_accounts || []).map(u => '@' + u).join(', '));
+      }
+    }
+  });
+}
+
+function reset_feed_preferences_ui() {
+  if (!confirm('Reset seluruh preferensi topik, kata kunci tersembunyi, dan mode feed ke pengaturan awal?')) return;
+  $.ajax({
+    type: 'POST',
+    url: '/api/feed/preferences/reset',
+    contentType: 'application/json',
+    data: JSON.stringify({ clear_feedback: true }),
+    success: function (res) {
+      if (res.result === 'success') {
+        load_feed_preferences_ui();
+        load_hidden_feed_posts_ui();
+        if (typeof show_alert === 'function') show_alert(res.msg || 'Preferensi feed direset.', false);
+      }
+    },
+    error: function (xhr) {
+      const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal mereset preferensi feed.';
+      if (typeof show_alert === 'function') show_alert(msg, true);
+    }
+  });
+}
+
+function load_hidden_feed_posts_ui() {
+  const $list = $('#hidden-posts-list');
+  if (!$list.length) return;
+  $.ajax({
+    type: 'GET',
+    url: '/api/feed/hidden-posts',
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const items = res.hidden_posts || [];
+      $list.empty();
+      if (!items.length) {
+        $list.html('<p class="font-body-sm text-secondary m-0">Tidak ada postingan yang disembunyikan.</p>');
+        return;
+      }
+      items.forEach(it => {
+        const pid = escapeHtml(it.post_id);
+        $list.append(`
+          <div class="flex items-center justify-between gap-3 p-3 rounded-xl bg-surface-container-low" id="hidden-item-row-${pid}">
+            <div class="min-w-0">
+              <div class="font-label-sm text-label-sm text-primary font-semibold">@${escapeHtml(it.author || '-')}</div>
+              <div class="font-body-sm text-body-sm text-on-surface truncate">${escapeHtml(it.snippet || '(Tanpa teks)')}</div>
+            </div>
+            <button type="button" onclick="restore_hidden_feed_post_ui('${pid}')"
+                    class="px-3.5 py-1.5 rounded-full bg-secondary-container hover:bg-primary-fixed text-on-secondary-container font-label-sm text-label-sm border-0 cursor-pointer shrink-0">
+              Tampilkan Kembali
+            </button>
+          </div>
+        `);
+      });
+    }
+  });
+}
+
+function restore_hidden_feed_post_ui(postId) {
+  $.ajax({
+    type: 'DELETE',
+    url: `/api/feed/hidden-posts/${encodeURIComponent(postId)}`,
+    success: function (res) {
+      if (res.result === 'success') {
+        $(`#hidden-item-row-${postId}`).fadeOut(200, function () {
+          $(this).remove();
+          if ($('#hidden-posts-list > div').length === 0) {
+            $('#hidden-posts-list').html('<p class="font-body-sm text-secondary m-0">Tidak ada postingan yang disembunyikan.</p>');
+          }
+        });
+      }
+    }
+  });
+}
+
+$(document).ready(function () {
+  const $formFeed = $('#form-feed-preferences');
+  if ($formFeed.length) {
+    $formFeed.on('submit', function (e) {
+      e.preventDefault();
+      const payload = {
+        feed_mode: $('#select-default-feed-mode').val() || 'following',
+        preferred_topics: _parse_csv_list($('#input-preferred-topics').val()),
+        muted_topics: _parse_csv_list($('#input-muted-topics').val()),
+        muted_keywords: _parse_csv_list($('#input-muted-keywords').val()),
+        reduced_accounts: _parse_csv_list($('#input-reduced-accounts').val()),
+      };
+      const $btn = $('#btn-save-feed-prefs');
+      $btn.prop('disabled', true);
+      $.ajax({
+        type: 'PUT',
+        url: '/api/feed/preferences',
+        contentType: 'application/json',
+        data: JSON.stringify(payload),
+        success: function (res) {
+          if (res.result === 'success') {
+            if (typeof show_alert === 'function') show_alert(res.msg || 'Preferensi feed disimpan.', false);
+          } else {
+            if (typeof show_alert === 'function') show_alert(res.msg || 'Gagal menyimpan preferensi.', true);
+          }
+        },
+        error: function (xhr) {
+          const msg = (xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : 'Gagal menyimpan preferensi.';
+          if (typeof show_alert === 'function') show_alert(msg, true);
+        },
+        complete: function () {
+          $btn.prop('disabled', false);
+        }
+      });
+    });
+  }
+});
