@@ -102,6 +102,66 @@ function render_post_images_html(images, galleryKey, isCompact = false) {
   return `<div class="post-media-grid post-media-grid-${count}${compactClass}">${itemsHtml}</div>`;
 }
 
+function format_edited_timestamp(isoStr) {
+  if (!isoStr) return '';
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    return dt.toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch (e) {
+    return dt.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function build_edited_badge_html(postId, isEdited, editedAt, isStitch, canOpenHistory) {
+  const formattedTs = editedAt ? format_edited_timestamp(editedAt) : '';
+  const titleAttr = formattedTs ? `Diedit pada ${escapeHtml(formattedTs)}` : 'Postingan telah diedit';
+  const labelText = formattedTs ? `· Edited (${escapeHtml(formattedTs)})` : '· Edited';
+  const cursorAttr = canOpenHistory
+    ? `onclick="open_edit_history('${escapeHtml(postId)}')" role="button" tabindex="0"`
+    : '';
+
+  if (isStitch) {
+    const cls = `text-on-surface-variant font-caption text-caption italic ml-1 post-edited-indicator${canOpenHistory ? ' cursor-pointer hover:text-primary hover:underline' : ''}${isEdited ? '' : ' hidden'}`;
+    return `<span class="${cls}" id="edited-badge-${postId}" title="${titleAttr}" ${cursorAttr}>${labelText}</span>`;
+  }
+  const clsBulma = `has-text-grey-light is-italic ml-1 post-edited-indicator${canOpenHistory ? ' is-clickable' : ''}${isEdited ? '' : ' is-hidden'}`;
+  const styleBulma = canOpenHistory ? 'style="cursor:pointer;"' : '';
+  return `<small class="${clsBulma}" id="edited-badge-${postId}" title="${titleAttr}" ${styleBulma} ${cursorAttr}>${labelText}</small>`;
+}
+
+function show_post_toast(msg, isError) {
+  let $toast = $('#sweeter-post-toast');
+  if (!$toast.length) {
+    $toast = $(`
+      <div id="sweeter-post-toast"
+           class="fixed bottom-5 right-5 z-[60] hidden max-w-sm rounded-xl px-4 py-2.5 text-sm font-medium shadow-lg transition-all"
+           role="status" aria-live="polite"></div>
+    `);
+    $(document.body).append($toast);
+  }
+  $toast
+    .stop(true, true)
+    .text(msg || '')
+    .removeClass('bg-primary-container text-on-primary bg-error text-white')
+    .addClass(isError ? 'bg-error text-white' : 'bg-primary-container text-on-primary')
+    .css({
+      backgroundColor: isError ? '#ba1a1a' : '#3e1b1b',
+      color: '#ffffff'
+    })
+    .fadeIn(150);
+  clearTimeout(window._sweeterPostToastTimer);
+  window._sweeterPostToastTimer = setTimeout(() => {
+    $toast.fadeOut(250);
+  }, 2800);
+}
+
 // --- Helper Formatting Waktu & Angka ---
 
 function time2str(date) {
@@ -268,6 +328,7 @@ function render_post_card(post, isStitch) {
   let comment_escaped = linkify_hashtags(comment_raw_escaped);
 
   let is_edited = Boolean(post['is_edited']);
+  let edited_at = post['edited_at'] || null;
   let is_mine = Boolean(post['is_mine']);
   let is_bookmarked = Boolean(post['is_bookmarked']);
 
@@ -319,6 +380,7 @@ function render_post_card(post, isStitch) {
       comment_escaped = linkify_hashtags(comment_raw_escaped);
       time_before = time2str(new Date(orig['date']));
       is_edited = Boolean(orig['is_edited']);
+      edited_at = orig['edited_at'] || null;
       display_images = Array.isArray(orig['images']) ? orig['images'] : [];
       image_gallery_key = orig['_id'];
 
@@ -412,9 +474,8 @@ function render_post_card(post, isStitch) {
   }
 
   if (isStitch) {
-    let edited_badge = is_edited
-      ? `<span class="text-on-surface-variant font-caption text-caption italic ml-1 post-edited-indicator" id="edited-badge-${post['_id']}">· edited</span>`
-      : `<span class="text-on-surface-variant font-caption text-caption italic ml-1 post-edited-indicator hidden" id="edited-badge-${post['_id']}">· edited</span>`;
+    const can_open_history = Boolean(is_mine && post_type !== 'repost');
+    let edited_badge = build_edited_badge_html(post['_id'], is_edited, edited_at, true, can_open_history);
 
     let owner_actions = '';
     if (post_type === 'repost') {
@@ -433,6 +494,9 @@ function render_post_card(post, isStitch) {
           <a href="/analytics/posts/${encodeURIComponent(post['_id'])}" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-primary no-underline flex items-center" title="Post Analytics">
             <span class="material-symbols-outlined text-[18px]">bar_chart</span>
           </a>
+          <button type="button" id="history-btn-${post['_id']}" onclick="open_edit_history('${post['_id']}')" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-primary border-0 bg-transparent cursor-pointer ${is_edited ? '' : 'hidden'}" title="Riwayat Edit">
+            <span class="material-symbols-outlined text-[18px]">history</span>
+          </button>
           <button type="button" onclick="open_edit_post('${post['_id']}')" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-on-surface border-0 bg-transparent cursor-pointer" title="Edit Post">
             <span class="material-symbols-outlined text-[18px]">edit</span>
           </button>
@@ -509,6 +573,7 @@ function render_post_card(post, isStitch) {
       <div id="edit-box-${post['_id']}" class="hidden mb-space-md bg-surface-container-low p-space-sm rounded-lg">
         <textarea id="edit-textarea-${post['_id']}" class="w-full bg-surface-container-lowest rounded-lg p-space-sm font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-1 focus:ring-primary-container resize-none transition-all" rows="3" maxlength="5000">${comment_raw_escaped}</textarea>
         <div id="edit-images-section-${post['_id']}" class="mt-space-xs"></div>
+        <div id="edit-feedback-${post['_id']}" class="hidden mt-1.5 text-xs font-medium text-error"></div>
         <div class="flex items-center justify-between gap-space-xs mt-space-xs">
           <div class="flex items-center gap-2">
             <input type="file" id="edit-image-input-${post['_id']}" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple class="hidden" onchange="handle_edit_image_select('${post['_id']}', this)"/>
@@ -603,9 +668,8 @@ function render_post_card(post, isStitch) {
     </article>
     `;
   } else {
-    let edited_badge_bulma = is_edited
-      ? `<small class="has-text-grey-light is-italic ml-1 post-edited-indicator" id="edited-badge-${post['_id']}">· edited</small>`
-      : `<small class="has-text-grey-light is-italic ml-1 post-edited-indicator is-hidden" id="edited-badge-${post['_id']}">· edited</small>`;
+    const can_open_history_bulma = Boolean(is_mine && post_type !== 'repost');
+    let edited_badge_bulma = build_edited_badge_html(post['_id'], is_edited, edited_at, false, can_open_history_bulma);
 
     let owner_actions_bulma = '';
     if (post_type === 'repost') {
@@ -620,6 +684,7 @@ function render_post_card(post, isStitch) {
         owner_actions_bulma = `
         <div class="media-right">
           <a href="/analytics/posts/${encodeURIComponent(post['_id'])}" class="button is-small is-white" title="Post Analytics"><i class="fa fa-bar-chart"></i></a>
+          <button type="button" id="history-btn-${post['_id']}" class="button is-small is-white ${is_edited ? '' : 'is-hidden'}" onclick="open_edit_history('${post['_id']}')" title="Riwayat Edit"><i class="fa fa-history"></i></button>
           <button type="button" class="button is-small is-white" onclick="open_edit_post('${post['_id']}')" title="Edit"><i class="fa fa-pencil"></i></button>
           <button type="button" class="button is-small is-white has-text-danger" onclick="delete_post('${post['_id']}')" title="Hapus"><i class="fa fa-trash"></i></button>
         </div>`;
@@ -642,12 +707,12 @@ function render_post_card(post, isStitch) {
         </div>
         <div class="media-content">
           <div class="content">
-            <p id="post-text-${post['_id']}">
+            <p>
               <strong>${profile_name_escaped}</strong> <small>@${username_escaped}</small>
               <a href="/post/${encodeURIComponent(target_post_id)}" class="has-text-grey"><small>${time_before}</small></a>
               ${edited_badge_bulma}
               <br/>
-              ${comment_escaped}
+              <span id="post-text-${post['_id']}">${comment_escaped}</span>
             </p>
             <div id="post-media-${post['_id']}">${post_images_html}</div>
             <div id="post-poll-container-${target_post_id}" data-poll-post-id="${escapeHtml(target_post_id)}">${post_poll_html}</div>
@@ -656,6 +721,7 @@ function render_post_card(post, isStitch) {
             <div id="edit-box-${post['_id']}" class="is-hidden mb-3">
               <textarea id="edit-textarea-${post['_id']}" class="textarea is-small" rows="3" maxlength="5000">${comment_raw_escaped}</textarea>
               <div id="edit-images-section-${post['_id']}" class="mt-2"></div>
+              <p id="edit-feedback-${post['_id']}" class="help is-danger is-hidden mt-1"></p>
               <div class="buttons is-right mt-1">
                 <input type="file" id="edit-image-input-${post['_id']}" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple class="is-hidden" onchange="handle_edit_image_select('${post['_id']}', this)"/>
                 <button type="button" class="button is-small is-light" onclick="$('#edit-image-input-${post['_id']}').click()">Gambar</button>
@@ -2000,38 +2066,63 @@ function handle_edit_image_select(post_id, inputEl) {
   render_edit_images_preview(post_id);
 }
 
+function _set_edit_feedback(post_id, msg) {
+  const $fb = $(`#edit-feedback-${post_id}`);
+  if (!$fb.length) {
+    if (msg) alert(msg);
+    return;
+  }
+  if (msg) {
+    $fb.text(msg).removeClass('hidden is-hidden').show();
+  } else {
+    $fb.text('').addClass('hidden is-hidden').hide();
+  }
+}
+
 function open_edit_post(post_id) {
   const cached = window.postsCache ? window.postsCache[post_id] : null;
   const existingImages = (cached && Array.isArray(cached.images)) ? cached.images : [];
   _clear_edit_image_previews(post_id);
+  _set_edit_feedback(post_id, '');
+  if (cached && typeof cached.comment === 'string') {
+    $(`#edit-textarea-${post_id}`).val(cached.comment);
+  }
   window.editPostImageState[post_id] = {
     kept: existingImages.map(img => ({ ...img })),
     newItems: []
   };
   render_edit_images_preview(post_id);
 
-  $(`#post-text-${post_id}`).addClass('hidden').hide();
+  $(`#post-text-${post_id}`).addClass('hidden is-hidden').hide();
   $(`#edit-box-${post_id}`).removeClass('hidden is-hidden').show();
   $(`#edit-textarea-${post_id}`).focus();
 }
 
 function cancel_edit_post(post_id) {
   _clear_edit_image_previews(post_id);
+  _set_edit_feedback(post_id, '');
+  const cached = window.postsCache ? window.postsCache[post_id] : null;
   $(`#edit-box-${post_id}`).addClass('hidden is-hidden').hide();
-  $(`#post-text-${post_id}`).removeClass('hidden').show();
+  if (cached && cached.comment) {
+    $(`#post-text-${post_id}`).removeClass('hidden is-hidden').show();
+  } else if ($(`#post-text-${post_id}`).text().trim()) {
+    $(`#post-text-${post_id}`).removeClass('hidden is-hidden').show();
+  }
 }
 
 function submit_edit_post(post_id) {
-  let newContent = $(`#edit-textarea-${post_id}`).val().trim();
+  let newContent = ($(`#edit-textarea-${post_id}`).val() || '').trim();
   const state = window.editPostImageState[post_id];
   const imgCount = state ? (state.kept.length + state.newItems.length) : 0;
 
+  _set_edit_feedback(post_id, '');
+
   if (!newContent && imgCount === 0) {
-    alert('Isi postingan atau minimal satu gambar wajib ada.');
+    _set_edit_feedback(post_id, 'Isi postingan atau minimal satu gambar wajib ada.');
     return;
   }
   if (newContent.length > 5000) {
-    alert('Isi postingan melebihi batas 5000 karakter.');
+    _set_edit_feedback(post_id, 'Isi postingan melebihi batas 5000 karakter.');
     return;
   }
 
@@ -2067,34 +2158,171 @@ function submit_edit_post(post_id) {
     ...ajaxOpts,
     success: function (res) {
       if (res.result === 'success') {
+        if (res.changed === false) {
+          cancel_edit_post(post_id);
+          show_post_toast('Tidak ada perubahan pada postingan.', false);
+          return;
+        }
         const updatedComment = res.comment !== undefined ? res.comment : newContent;
         const updatedImages = Array.isArray(res.images) ? res.images : [];
+        const isEditedNow = Boolean(res.is_edited);
+        const editedAtNow = res.edited_at || res.updated_at || new Date().toISOString();
         if (window.postsCache && window.postsCache[post_id]) {
           window.postsCache[post_id].comment = updatedComment;
+          window.postsCache[post_id].hashtags = Array.isArray(res.hashtags) ? res.hashtags : window.postsCache[post_id].hashtags;
           window.postsCache[post_id].images = updatedImages;
-          window.postsCache[post_id].is_edited = true;
+          window.postsCache[post_id].is_edited = isEditedNow;
+          window.postsCache[post_id].edited_at = editedAtNow;
+          window.postsCache[post_id].edit_count = res.edit_count || ((window.postsCache[post_id].edit_count || 0) + 1);
         }
         const renderedText = linkify_hashtags(escapeHtml(updatedComment));
         const $textEl = $(`#post-text-${post_id}`);
         $textEl.html(renderedText);
         if (updatedComment) {
-          $textEl.removeClass('hidden').show();
+          $textEl.removeClass('hidden is-hidden').show();
         } else {
-          $textEl.addClass('hidden').hide();
+          $textEl.addClass('hidden is-hidden').hide();
         }
         $(`#post-media-${post_id}`).html(render_post_images_html(updatedImages, post_id, false));
         _clear_edit_image_previews(post_id);
+        _set_edit_feedback(post_id, '');
         $(`#edit-box-${post_id}`).addClass('hidden is-hidden').hide();
-        $(`#edited-badge-${post_id}`).removeClass('hidden is-hidden').show();
+
+        const $badge = $(`#edited-badge-${post_id}`);
+        if ($badge.length && isEditedNow) {
+          const tsFormatted = format_edited_timestamp(editedAtNow);
+          const badgeText = tsFormatted ? `· Edited (${tsFormatted})` : '· Edited';
+          $badge
+            .text(badgeText)
+            .attr('title', tsFormatted ? `Diedit pada ${tsFormatted}` : 'Postingan telah diedit')
+            .removeClass('hidden is-hidden')
+            .show();
+        }
+        $(`#history-btn-${post_id}`).removeClass('hidden is-hidden').show();
+        show_post_toast('Postingan berhasil diperbarui.', false);
       } else {
-        alert(res.msg || 'Gagal memperbarui postingan.');
+        _set_edit_feedback(post_id, res.msg || 'Gagal memperbarui postingan.');
       }
     },
     error: function (xhr) {
-      handle_ajax_error(xhr, 'Gagal memperbarui postingan.');
+      if (xhr.status === 401) {
+        handle_ajax_error(xhr, 'Sesi Anda telah berakhir.');
+        return;
+      }
+      let errMsg = 'Gagal memperbarui postingan.';
+      if (xhr.responseJSON && xhr.responseJSON.msg) {
+        errMsg = xhr.responseJSON.msg;
+      }
+      _set_edit_feedback(post_id, errMsg);
     },
     complete: function () {
       $btn.prop('disabled', false).text('Simpan');
+    }
+  });
+}
+
+function _ensure_edit_history_modal() {
+  if ($('#edit-history-modal').length) return;
+  const modalHtml = `
+    <div id="edit-history-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,0.48); align-items:center; justify-content:center; padding:1rem;">
+      <div class="bg-surface-container-lowest rounded-2xl w-full max-w-xl shadow-xl border border-outline-variant/40 overflow-hidden flex flex-col max-h-[85vh]" style="background:#ffffff; border-radius:1rem; width:100%; max-width:36rem; max-height:85vh; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,0.2);">
+        <div class="flex items-center justify-between px-5 py-3.5 border-b border-surface-container-high" style="display:flex; align-items:center; justify-content:space-between; padding:0.9rem 1.25rem; border-bottom:1px solid #efeeec;">
+          <div style="display:flex; align-items:center; gap:0.5rem;">
+            <span class="material-symbols-outlined text-[20px] text-primary" style="color:#583030;">history</span>
+            <h3 class="font-headline-sm text-[17px] font-bold text-on-surface m-0" style="margin:0; font-size:1.05rem; font-weight:700; color:#1a1c1b;">Riwayat Edit Postingan</h3>
+          </div>
+          <button type="button" onclick="close_edit_history_modal()" class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container-high border-0 bg-transparent cursor-pointer" style="border:0; background:transparent; cursor:pointer; padding:0.25rem;" aria-label="Tutup">&times;</button>
+        </div>
+        <div id="edit-history-meta" class="px-5 py-2 text-xs text-on-surface-variant bg-surface-container-low/60 border-b border-surface-container-high hidden" style="padding:0.5rem 1.25rem; font-size:0.78rem; color:#514443; background:#f4f3f1; border-bottom:1px solid #efeeec;"></div>
+        <div id="edit-history-body" class="p-5 overflow-y-auto flex-1 space-y-3" style="padding:1.1rem 1.25rem; overflow-y:auto; flex:1;">
+          <div class="text-center py-6 text-on-surface-variant">Memuat riwayat edit…</div>
+        </div>
+        <div class="flex items-center justify-end px-5 py-3 border-t border-surface-container-high bg-surface-container-low/40" style="display:flex; justify-content:flex-end; padding:0.75rem 1.25rem; border-top:1px solid #efeeec; background:#faf9f7;">
+          <button type="button" onclick="close_edit_history_modal()" class="px-4 py-1.5 rounded-full bg-surface-container-high text-on-surface font-label-md text-label-md hover:bg-surface-container-highest border-0 cursor-pointer" style="border:0; border-radius:9999px; padding:0.4rem 1.1rem; background:#e9e8e6; color:#1a1c1b; cursor:pointer; font-weight:600;">Tutup</button>
+        </div>
+      </div>
+    </div>
+  `;
+  $(document.body).append(modalHtml);
+  $('#edit-history-modal').on('click', function (e) {
+    if (e.target === this) close_edit_history_modal();
+  });
+}
+
+function close_edit_history_modal() {
+  $('#edit-history-modal').addClass('hidden').css('display', 'none');
+}
+
+function open_edit_history(post_id) {
+  if (!post_id) return;
+  _ensure_edit_history_modal();
+  const $modal = $('#edit-history-modal');
+  const $meta = $('#edit-history-meta');
+  const $body = $('#edit-history-body');
+
+  $meta.addClass('hidden').hide().text('');
+  $body.html('<div class="text-center py-6 text-on-surface-variant" style="text-align:center; padding:1.5rem 0; color:#514443;"><i class="fa fa-spinner fa-spin mr-2"></i> Memuat riwayat edit…</div>');
+  $modal.removeClass('hidden').css('display', 'flex');
+
+  $.ajax({
+    type: 'GET',
+    url: `/api/posts/${encodeURIComponent(post_id)}/history`,
+    success: function (res) {
+      if (res.result !== 'success') {
+        $body.html(`<div class="p-4 rounded-xl bg-error-container text-on-error-container text-sm">${escapeHtml(res.msg || 'Gagal memuat riwayat edit.')}</div>`);
+        return;
+      }
+      const list = Array.isArray(res.history) ? res.history : [];
+      const editedLabel = res.edited_at ? format_edited_timestamp(res.edited_at) : '';
+      $meta
+        .text(`Total edit: ${res.edit_count || list.length} · Menyimpan maksimal ${res.max_history || 20} revisi terbaru${editedLabel ? ' · Terakhir diedit: ' + editedLabel : ''}`)
+        .removeClass('hidden')
+        .show();
+
+      if (list.length === 0) {
+        $body.html('<div class="text-center py-6 text-on-surface-variant text-sm" style="text-align:center; color:#514443;">Belum ada riwayat perubahan untuk postingan ini.</div>');
+        return;
+      }
+
+      const itemsHtml = list.map((rev) => {
+        const tsText = escapeHtml(format_edited_timestamp(rev.edited_at) || rev.edited_at || '-');
+        const verNum = Number(rev.version || 1);
+        const summaryText = escapeHtml(rev.change_summary || 'Memperbarui postingan');
+        const prevText = escapeHtml(rev.previous_content || '');
+        const newText = escapeHtml(rev.new_content || '');
+        const prevMediaCnt = Number(rev.previous_image_count || 0);
+        const newMediaCnt = Number(rev.new_image_count || 0);
+        const mediaNote = (prevMediaCnt !== newMediaCnt || Number(rev.added_image_count || 0) > 0 || Number(rev.removed_image_count || 0) > 0)
+          ? `<div style="margin-top:0.45rem; font-size:0.75rem; color:#675c59;">Media: ${prevMediaCnt} &rarr; ${newMediaCnt} gambar (media terhapus tidak dipulihkan)</div>`
+          : '';
+        return `
+          <div style="border:1px solid #e9e8e6; border-radius:0.75rem; padding:0.85rem; margin-bottom:0.75rem; background:#faf9f7;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.4rem; flex-wrap:wrap;">
+              <span style="font-size:0.75rem; font-weight:700; color:#583030; background:#ecdcd8; padding:0.15rem 0.55rem; border-radius:9999px;">Revisi #${verNum}</span>
+              <span style="font-size:0.75rem; color:#675c59;">${tsText}</span>
+            </div>
+            <div style="font-size:0.78rem; font-weight:600; color:#514443; margin-bottom:0.5rem;">${summaryText}</div>
+            <div style="background:#ffffff; border:1px solid #efeeec; border-radius:0.5rem; padding:0.55rem 0.7rem; margin-bottom:0.4rem;">
+              <div style="font-size:0.7rem; font-weight:700; color:#837373; text-transform:uppercase; margin-bottom:0.2rem;">Sebelumnya</div>
+              <div style="font-size:0.85rem; color:#514443; white-space:pre-wrap; word-break:break-word;">${prevText || '<em style="color:#837373;">(Tanpa teks)</em>'}</div>
+            </div>
+            <div style="background:#ffffff; border:1px solid #d5c2c1; border-radius:0.5rem; padding:0.55rem 0.7rem;">
+              <div style="font-size:0.7rem; font-weight:700; color:#583030; text-transform:uppercase; margin-bottom:0.2rem;">Sesudah</div>
+              <div style="font-size:0.85rem; color:#1a1c1b; white-space:pre-wrap; word-break:break-word;">${newText || '<em style="color:#837373;">(Tanpa teks)</em>'}</div>
+            </div>
+            ${mediaNote}
+          </div>
+        `;
+      }).join('');
+
+      $body.html(itemsHtml);
+    },
+    error: function (xhr) {
+      let msg = 'Gagal memuat riwayat edit.';
+      if (xhr.responseJSON && xhr.responseJSON.msg) {
+        msg = xhr.responseJSON.msg;
+      }
+      $body.html(`<div style="padding:0.85rem; border-radius:0.75rem; background:#ffdad6; color:#93000a; font-size:0.85rem;">${escapeHtml(msg)}</div>`);
     }
   });
 }
