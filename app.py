@@ -14,6 +14,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from bson import ObjectId
 from bson.errors import InvalidId
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from flask import (
@@ -1704,6 +1705,8 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         op['bookmark_collection_ids'] = my_collection_map.get(opid, [])
         op['is_mine'] = (op.get('username') == current_username)
         op['is_edited'] = bool(op.get('is_edited', False))
+        op['edited_at'] = (op.get('edited_at') or op.get('updated_at')) if op['is_edited'] else None
+        op['edit_count'] = int(op.get('edit_count') or 0) if op['is_edited'] else 0
         op['images'] = op.get('images') if isinstance(op.get('images'), list) else []
         if op.get('post_type') == 'poll' and isinstance(op.get('poll'), dict):
             op['poll'] = _build_enriched_poll_payload(
@@ -1732,6 +1735,8 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         post['feed_feedback'] = my_feedback_map.get(pid)
         post['is_mine'] = (post.get('username') == current_username)
         post['is_edited'] = bool(post.get('is_edited', False))
+        post['edited_at'] = (post.get('edited_at') or post.get('updated_at')) if post['is_edited'] else None
+        post['edit_count'] = int(post.get('edit_count') or 0) if post['is_edited'] else 0
         post['images'] = post.get('images') if isinstance(post.get('images'), list) else []
         post['hashtags'] = post.get('hashtags') if ('hashtags' in post and post.get('hashtags') is not None) else extract_hashtags(post.get('comment', ''))
         if post.get('post_type') == 'poll' and isinstance(post.get('poll'), dict):
@@ -3540,6 +3545,8 @@ def change_username():
         db.community_members.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
     if hasattr(db, 'poll_votes'):
         db.poll_votes.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
+    if hasattr(db, 'post_edit_history'):
+        db.post_edit_history.update_many({'editor_username': current_username}, {'$set': {'editor_username': new_username}})
 
     user_doc = db.users.find_one({'username': new_username})
     new_payload = {
@@ -3820,6 +3827,7 @@ def delete_account():
         db.thumbs.delete_many({'post_id': {'$in': post_ids}})
         if hasattr(db, 'poll_votes'):
             db.poll_votes.delete_many({'poll_post_id': {'$in': post_ids}})
+        _cleanup_post_edit_history(post_ids)
         for pid in post_ids:
             cleanup_notifications_for_post(pid)
 
@@ -3841,6 +3849,8 @@ def delete_account():
     db.thumbs.delete_many({'username': current_username})
     if hasattr(db, 'poll_votes'):
         db.poll_votes.delete_many({'user_id': current_username})
+    if hasattr(db, 'post_edit_history'):
+        db.post_edit_history.delete_many({'editor_username': current_username})
 
     # 4. Hapus relasi follow & follow requests
     db.follows.delete_many({'$or': [{'follower': current_username}, {'following': current_username}]})
@@ -4635,6 +4645,7 @@ def take_moderation_action(report_id):
             db.comments.delete_many({'post_id': target_id})
             if hasattr(db, 'poll_votes'):
                 db.poll_votes.delete_many({'poll_post_id': target_id})
+            _cleanup_post_edit_history(target_id)
             db.posts.delete_many({'original_post_id': target_id, 'post_type': 'repost'})
             cleanup_notifications_for_post(target_id)
 
@@ -5194,22 +5205,121 @@ def notifications_page():
         return redirect(url_for('login'))
 
 
-@app.route('/api/posts/<post_id>/edit', methods=['POST'])
-@app.route('/edit_post', methods=['POST'])
+MAX_EDIT_HISTORY_PER_POST = 20
+
+
+def _build_edit_change_summary(
+    old_content,
+    new_content,
+    old_img_count,
+    new_img_count,
+    removed_count,
+    added_count,
+):
+    """Membangun ringkasan perubahan yang ringkas dan aman untuk catatan revisi."""
+    parts = []
+    if (old_content or '') != (new_content or ''):
+        if not old_content and new_content:
+            parts.append('Menambahkan teks')
+        elif old_content and not new_content:
+            parts.append('Menghapus teks')
+        else:
+            parts.append('Mengubah teks')
+    if added_count > 0:
+        parts.append(f'Menambah {added_count} gambar')
+    if removed_count > 0:
+        parts.append(f'Menghapus {removed_count} gambar')
+    if not parts and old_img_count != new_img_count:
+        parts.append('Mengubah media')
+    return ' · '.join(parts) if parts else 'Memperbarui postingan'
+
+
+def _cleanup_post_edit_history(post_ids):
+    """Menghapus riwayat edit untuk satu atau lebih post_id dengan aman."""
+    if not hasattr(db, 'post_edit_history') or not post_ids:
+        return
+    if isinstance(post_ids, str):
+        db.post_edit_history.delete_many({'post_id': post_ids})
+    else:
+        pid_list = [str(pid) for pid in post_ids if pid]
+        if pid_list:
+            db.post_edit_history.delete_many({'post_id': {'$in': pid_list}})
+
+
+def _record_post_edit_revision(
+    target_pid,
+    editor_username,
+    version,
+    old_content,
+    new_content,
+    old_tags,
+    new_tags,
+    old_img_count,
+    new_img_count,
+    removed_count,
+    added_count,
+    edited_at_iso,
+):
+    """Menyimpan snapshot revisi sebelumnya dan menjaga batas MAX_EDIT_HISTORY_PER_POST."""
+    if not hasattr(db, 'post_edit_history'):
+        return
+    summary = _build_edit_change_summary(
+        old_content,
+        new_content,
+        old_img_count,
+        new_img_count,
+        removed_count,
+        added_count,
+    )
+    revision_doc = {
+        'post_id': target_pid,
+        'editor_username': editor_username,
+        'version': int(version),
+        'previous_content': old_content,
+        'new_content': new_content,
+        'previous_hashtags': list(old_tags or []),
+        'new_hashtags': list(new_tags or []),
+        'previous_image_count': int(old_img_count),
+        'new_image_count': int(new_img_count),
+        'removed_image_count': int(removed_count),
+        'added_image_count': int(added_count),
+        'change_summary': summary,
+        'edited_at': edited_at_iso,
+    }
+    db.post_edit_history.insert_one(revision_doc)
+
+    # Pangkas revisi paling lama agar jumlah riwayat per post tetap dibatasi MAX_EDIT_HISTORY_PER_POST
+    revisions = list(
+        db.post_edit_history.find(
+            {'post_id': target_pid},
+            {'_id': 1, 'version': 1, 'edited_at': 1},
+        )
+    )
+    if len(revisions) > MAX_EDIT_HISTORY_PER_POST:
+        revisions.sort(
+            key=lambda r: (int(r.get('version') or 0), str(r.get('edited_at') or '')),
+            reverse=True,
+        )
+        stale_ids = [r['_id'] for r in revisions[MAX_EDIT_HISTORY_PER_POST:] if r.get('_id') is not None]
+        if stale_ids:
+            db.post_edit_history.delete_many({'_id': {'$in': stale_ids}})
+
+
+@app.route('/api/posts/<post_id>/edit', methods=['POST', 'PUT'])
+@app.route('/edit_post', methods=['POST', 'PUT'])
 def edit_post(post_id=None):
     """
     Endpoint pengeditan isi postingan milik pengguna sendiri.
-    Memeriksa hak kepemilikan (403 jika bukan pemilik) dan validasi konten.
+    Memeriksa hak kepemilikan (403 jika bukan pemilik), validasi konten,
+    mendeteksi no-op tanpa revisi kosong, dan menyimpan riwayat edit terbatas.
     """
-    token_receive = request.cookies.get('mytoken')
-    if not token_receive:
-        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
-
-    try:
-        payload = jwt.decode(token_receive, SECRET_KEY, algorithms=['HS256'])
-        current_username = payload.get('id')
-    except (jwt.ExpiredSignatureError, jwt.exceptions.PyJWTError):
+    payload = get_current_user_from_token()
+    if not payload:
+        token_receive = request.cookies.get('mytoken')
+        if not token_receive:
+            return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
         return jsonify({'result': 'fail', 'msg': 'Session expired or invalid'}), 401
+    current_username = payload.get('id')
 
     target_pid = _extract_post_id(post_id)
     if not target_pid:
@@ -5226,12 +5336,20 @@ def edit_post(post_id=None):
     if post_doc.get('username') != current_username:
         return jsonify({'result': 'fail', 'msg': 'You do not have permission to edit this post'}), 403
 
+    if post_doc.get('post_type') == 'repost':
+        return jsonify({'result': 'fail', 'msg': 'Repost tidak dapat diedit.'}), 400
+
+    if post_doc.get('publication_status') == 'publishing':
+        return jsonify({'result': 'fail', 'msg': 'Postingan sedang dalam proses publikasi, coba sesaat lagi.'}), 409
+
     # Validasi konten & gambar baru
     new_content = None
     json_body = None
     if request.is_json:
         json_body = request.get_json(silent=True) or {}
         new_content = json_body.get('comment')
+        if new_content is None:
+            new_content = json_body.get('comment_give')
     if new_content is None:
         new_content = request.form.get('comment_give')
         if new_content is None:
@@ -5251,7 +5369,7 @@ def edit_post(post_id=None):
     # Cek apakah request menyertakan pengelolaan gambar (keep_images atau file baru)
     new_files = []
     for key in ('images', 'images[]', 'file_give'):
-        new_files.extend(request.files.getlist(key))
+        new_files.extend([f for f in request.files.getlist(key) if f and getattr(f, 'filename', '')])
 
     has_keep_param = (
         (json_body is not None and 'keep_images' in json_body)
@@ -5301,6 +5419,31 @@ def edit_post(post_id=None):
         except ValueError as err:
             return jsonify({'result': 'fail', 'msg': str(err)}), 400
 
+    # Deteksi apakah ada perubahan nyata sebelum menyimpan media/revisi
+    old_content = (post_doc.get('comment') or '').strip()
+    old_image_filenames = [img.get('filename') for img in existing_images if isinstance(img, dict) and img.get('filename')]
+    kept_image_filenames = [img.get('filename') for img in kept_images if isinstance(img, dict) and img.get('filename')]
+    content_changed = (new_content != old_content)
+    media_changed = (len(validated_new) > 0) or (kept_image_filenames != old_image_filenames)
+
+    if not content_changed and not media_changed:
+        was_edited = bool(post_doc.get('is_edited', False))
+        existing_edited_at = (post_doc.get('edited_at') or post_doc.get('updated_at')) if was_edited else None
+        existing_tags = post_doc.get('hashtags') if isinstance(post_doc.get('hashtags'), list) else extract_hashtags(old_content)
+        return jsonify({
+            'result': 'success',
+            'msg': 'Tidak ada perubahan pada postingan',
+            'changed': False,
+            'post_id': target_pid,
+            'comment': old_content,
+            'hashtags': existing_tags,
+            'images': existing_images,
+            'is_edited': was_edited,
+            'edited_at': existing_edited_at,
+            'updated_at': post_doc.get('updated_at'),
+            'edit_count': int(post_doc.get('edit_count') or 0) if was_edited else 0,
+        }), 200
+
     saved_new_images = []
     try:
         for data_bytes, ext, mime_type, _size in validated_new:
@@ -5308,16 +5451,41 @@ def edit_post(post_id=None):
 
         final_images = kept_images + saved_new_images
         tags = extract_hashtags(new_content)
+        old_tags = post_doc.get('hashtags') if isinstance(post_doc.get('hashtags'), list) else extract_hashtags(old_content)
         now = datetime.now(timezone.utc).isoformat()
-        db.posts.update_one(
-            {'_id': ObjectId(target_pid)},
-            {'$set': {
-                'comment': new_content,
-                'hashtags': tags,
-                'images': final_images,
-                'is_edited': True,
-                'updated_at': now
-            }}
+
+        updated_post = db.posts.find_one_and_update(
+            {'_id': ObjectId(target_pid), 'username': current_username},
+            {
+                '$set': {
+                    'comment': new_content,
+                    'hashtags': tags,
+                    'images': final_images,
+                    'is_edited': True,
+                    'edited_at': now,
+                    'updated_at': now,
+                },
+                '$inc': {'edit_count': 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated_post:
+            raise RuntimeError('Post not found during update')
+
+        new_version = int(updated_post.get('edit_count') or 1)
+        _record_post_edit_revision(
+            target_pid=target_pid,
+            editor_username=current_username,
+            version=new_version,
+            old_content=old_content,
+            new_content=new_content,
+            old_tags=old_tags,
+            new_tags=tags,
+            old_img_count=len(existing_images),
+            new_img_count=len(final_images),
+            removed_count=len(removed_filenames),
+            added_count=len(saved_new_images),
+            edited_at_iso=now,
         )
     except Exception as exc:
         # Rollback gambar baru jika update DB gagal, dan biarkan gambar lama tetap aman
@@ -5332,10 +5500,77 @@ def edit_post(post_id=None):
     return jsonify({
         'result': 'success',
         'msg': 'Post updated successfully',
+        'changed': True,
         'post_id': target_pid,
         'comment': new_content,
+        'hashtags': tags,
         'images': final_images,
-        'is_edited': True
+        'is_edited': True,
+        'edited_at': now,
+        'updated_at': now,
+        'edit_count': new_version,
+    }), 200
+
+
+@app.route('/api/posts/<post_id>/history', methods=['GET'])
+@app.route('/api/posts/<post_id>/edit-history', methods=['GET'])
+def get_post_edit_history_api(post_id):
+    """Mengambil riwayat edit postingan — strictly owner-only."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+
+    current_username = payload.get('id')
+    if not post_id or not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id)})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Post not found'}), 404
+
+    if post_doc.get('username') != current_username:
+        return jsonify({'result': 'fail', 'msg': 'Hanya pemilik postingan yang dapat melihat riwayat edit.'}), 403
+
+    revisions = []
+    if hasattr(db, 'post_edit_history'):
+        revisions = list(db.post_edit_history.find({'post_id': post_id}))
+        revisions.sort(
+            key=lambda r: (int(r.get('version') or 0), str(r.get('edited_at') or '')),
+            reverse=True,
+        )
+        revisions = revisions[:MAX_EDIT_HISTORY_PER_POST]
+
+    history_payload = []
+    for rev in revisions:
+        history_payload.append({
+            '_id': str(rev.get('_id', '')),
+            'post_id': rev.get('post_id', post_id),
+            'editor_username': rev.get('editor_username', post_doc.get('username')),
+            'version': int(rev.get('version') or 1),
+            'previous_content': rev.get('previous_content', ''),
+            'new_content': rev.get('new_content', ''),
+            'previous_hashtags': rev.get('previous_hashtags') if isinstance(rev.get('previous_hashtags'), list) else [],
+            'new_hashtags': rev.get('new_hashtags') if isinstance(rev.get('new_hashtags'), list) else [],
+            'previous_image_count': int(rev.get('previous_image_count') or 0),
+            'new_image_count': int(rev.get('new_image_count') or 0),
+            'removed_image_count': int(rev.get('removed_image_count') or 0),
+            'added_image_count': int(rev.get('added_image_count') or 0),
+            'change_summary': rev.get('change_summary', 'Memperbarui postingan'),
+            'edited_at': rev.get('edited_at'),
+        })
+
+    is_edited = bool(post_doc.get('is_edited', False))
+    edited_at = (post_doc.get('edited_at') or post_doc.get('updated_at')) if is_edited else None
+
+    return jsonify({
+        'result': 'success',
+        'post_id': post_id,
+        'is_edited': is_edited,
+        'edited_at': edited_at,
+        'edit_count': int(post_doc.get('edit_count') or len(history_payload)) if is_edited else 0,
+        'max_history': MAX_EDIT_HISTORY_PER_POST,
+        'current_content': post_doc.get('comment', ''),
+        'history': history_payload,
     }), 200
 
 
@@ -5393,6 +5628,7 @@ def delete_post_endpoint(post_id=None):
         db.post_impressions.delete_many({'post_id': target_pid})
     if hasattr(db, 'poll_votes'):
         db.poll_votes.delete_many({'poll_post_id': target_pid})
+    _cleanup_post_edit_history(target_pid)
     db.posts.delete_many({'original_post_id': target_pid, 'post_type': 'repost'})
     cleanup_notifications_for_post(target_pid)
 
@@ -7192,6 +7428,7 @@ def delete_community_api(identifier):
         db.comments.delete_many({'post_id': pid_str})
         if hasattr(db, 'poll_votes'):
             db.poll_votes.delete_many({'poll_post_id': pid_str})
+        _cleanup_post_edit_history(pid_str)
         cleanup_notifications_for_post(pid_str)
         if p.get('post_type') != 'repost':
             for img in (p.get('images') or []):
