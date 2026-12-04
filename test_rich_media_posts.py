@@ -342,6 +342,7 @@ class _MockDB:
         self.bookmark_collections = _MockCollection()
         self.bookmark_collection_items = _MockCollection()
         self.feed_feedback = _MockCollection()
+        self.post_edit_history = _MockCollection()
 
 
 def run_tests(use_mock_db=False):

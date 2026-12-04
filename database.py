@@ -149,6 +149,10 @@ def init_indexes():
         db.feed_feedback.create_index([("user_id", 1), ("post_id", 1)], unique=True)
         db.feed_feedback.create_index([("user_id", 1), ("feedback_type", 1), ("created_at", -1)])
         db.feed_feedback.create_index([("post_id", 1)])
+        # 38. Index untuk Post Edit History
+        db.post_edit_history.create_index([("post_id", 1), ("version", -1)])
+        db.post_edit_history.create_index([("post_id", 1), ("edited_at", -1)])
+        db.post_edit_history.create_index([("editor_username", 1), ("edited_at", -1)])
     except Exception as e:
         print(f"Warning saat inisialisasi index MongoDB: {e}")
 
