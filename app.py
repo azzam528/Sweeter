@@ -719,6 +719,13 @@ def serve_community_image(filename):
     return _serve_safe_upload_dir(filename, app.config["COMMUNITY_UPLOAD_DIR"])
 
 
+MAX_PINNED_COMMUNITY_POSTS = 3
+MAX_COMMUNITY_RULES = 20
+COMMUNITY_RULE_TITLE_MAX = 100
+COMMUNITY_RULE_DESC_MAX = 500
+COMMUNITY_MOD_ROLES = ("creator", "owner", "moderator")
+
+
 def _get_community_membership(community_id: str, username: str):
     """Mengambil dokumen keanggotaan user pada suatu komunitas jika ada."""
     if not community_id or not username or not hasattr(db, "community_members"):
@@ -729,6 +736,109 @@ def _get_community_membership(community_id: str, username: str):
 def _is_community_member(community_id: str, username: str) -> bool:
     """Memeriksa apakah user terdaftar sebagai anggota komunitas."""
     return bool(_get_community_membership(community_id, username))
+
+
+def _is_community_owner(comm_doc: dict, username: str) -> bool:
+    """Memeriksa apakah user adalah pemilik (creator/owner) komunitas."""
+    if not comm_doc or not username:
+        return False
+    if comm_doc.get("creator_id") == username:
+        return True
+    m = _get_community_membership(str(comm_doc.get("_id", "")), username)
+    return bool(m and m.get("role") in ("creator", "owner"))
+
+
+def _can_moderate_community(community_id: str, username: str, comm_doc: dict = None) -> bool:
+    """Memeriksa apakah user memiliki peran owner atau moderator pada komunitas."""
+    if not community_id or not username:
+        return False
+    if comm_doc and comm_doc.get("creator_id") == username:
+        return True
+    m = _get_community_membership(community_id, username)
+    return bool(m and m.get("role") in COMMUNITY_MOD_ROLES)
+
+
+def _is_community_banned(community_id: str, username: str) -> bool:
+    """Memeriksa apakah user sedang di-ban dari komunitas."""
+    if not community_id or not username or not hasattr(db, "community_bans"):
+        return False
+    return bool(db.community_bans.find_one({"community_id": str(community_id), "user_id": username}))
+
+
+def _check_community_posting_access(comm_doc: dict, username: str):
+    """Memvalidasi keanggotaan & status ban user sebelum memposting ke komunitas."""
+    cid = str(comm_doc["_id"])
+    if _is_community_banned(cid, username):
+        return jsonify({
+            "result": "fail",
+            "code": "COMMUNITY_BANNED",
+            "msg": "Anda telah diblokir (banned) dari komunitas ini dan tidak dapat memposting."
+        }), 403
+    if not _is_community_member(cid, username):
+        return jsonify({
+            "result": "fail",
+            "msg": "Anda harus bergabung dengan komunitas ini untuk membuat postingan di dalamnya."
+        }), 403
+    return None
+
+
+def _log_community_moderation(
+    community_id: str,
+    actor_username: str,
+    action_type: str,
+    target_type: str = None,
+    target_id: str = None,
+    target_user: str = None,
+    reason: str = "",
+    details: dict = None,
+):
+    """Mencatat setiap tindakan moderasi komunitas ke log audit."""
+    if not community_id or not actor_username or not hasattr(db, "community_moderation_logs"):
+        return None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    doc = {
+        "community_id": str(community_id),
+        "actor_username": actor_username,
+        "action_type": action_type,
+        "target_type": target_type,
+        "target_id": str(target_id) if target_id else None,
+        "target_user": target_user,
+        "reason": (reason or "").strip()[:300],
+        "details": details if isinstance(details, dict) else {},
+        "created_at": now_iso,
+    }
+    res = db.community_moderation_logs.insert_one(doc)
+    doc["_id"] = str(res.inserted_id)
+    return doc
+
+
+def _delete_post_with_cascade(post_doc: dict):
+    """Menghapus postingan beserta seluruh reaksi, komentar, polling, repost, dan notifikasi terkait."""
+    target_pid = str(post_doc["_id"])
+    db.posts.delete_one({"_id": ObjectId(target_pid)})
+    db.bookmarks.delete_many({"post_id": target_pid})
+    if hasattr(db, "bookmark_collection_items"):
+        db.bookmark_collection_items.delete_many({"post_id": target_pid})
+    if hasattr(db, "feed_feedback"):
+        db.feed_feedback.delete_many({"post_id": target_pid})
+    db.likes.delete_many({"post_id": target_pid})
+    db.stars.delete_many({"post_id": target_pid})
+    db.thumbs.delete_many({"post_id": target_pid})
+    db.comments.delete_many({"post_id": target_pid})
+    if hasattr(db, "comment_reactions"):
+        db.comment_reactions.delete_many({"post_id": target_pid})
+    if hasattr(db, "post_impressions"):
+        db.post_impressions.delete_many({"post_id": target_pid})
+    if hasattr(db, "poll_votes"):
+        db.poll_votes.delete_many({"poll_post_id": target_pid})
+    _cleanup_post_edit_history(target_pid)
+    db.posts.delete_many({"original_post_id": target_pid, "post_type": "repost"})
+    cleanup_notifications_for_post(target_pid)
+
+    if post_doc.get("post_type") != "repost":
+        for img in (post_doc.get("images") or []):
+            if isinstance(img, dict) and img.get("filename"):
+                safe_delete_post_image(img["filename"], check_db_refs=True)
 
 
 def _get_user_joined_community_ids(username: str) -> list:
@@ -742,7 +852,7 @@ def _user_can_access_post(post_doc: dict, current_username: str = None) -> bool:
     """
     Memastikan postingan dapat diakses oleh current_username:
     0. Postingan harus berstatus dipublikasikan (scheduled/failed/cancelled/draft tidak terbuka di endpoint publik).
-    1. Pemilik postingan (author) selalu berhak mengakses postingannya sendiri.
+    1. Pemilik postingan (author) selalu berhak mengakses postingannya sendiri (kecuali diban dari komunitas target saat berinteraksi).
     2. Postingan dari akun yang memiliki relasi block (diblokir atau memblokir) tidak dapat diakses.
     3. Postingan dari akun yang dinonaktifkan (deactivated) tidak dapat diakses.
     4. Post privacy:
@@ -750,9 +860,15 @@ def _user_can_access_post(post_doc: dict, current_username: str = None) -> bool:
        - 'followers': hanya author dan follower yang disetujui (is_following).
        - 'public': dapat diakses publik (asalkan akun author bukan akun privat).
     5. Account privacy: jika akun author adalah akun privat, hanya author dan follower yang disetujui.
-    6. Community privacy: jika post berada dalam komunitas private, hanya anggota komunitas yang dapat mengakses.
+    6. Community privacy & ban:
+       - Pengguna yang diban dari komunitas tidak dapat mengakses/berinteraksi pada konten komunitas tersebut.
+       - Jika post berada dalam komunitas private, hanya anggota komunitas yang dapat mengakses.
     """
     if not post_doc or not is_post_published(post_doc):
+        return False
+
+    cid = post_doc.get("community_id")
+    if cid and current_username and _is_community_banned(str(cid), current_username):
         return False
 
     post_author = post_doc.get("username")
@@ -784,7 +900,6 @@ def _user_can_access_post(post_doc: dict, current_username: str = None) -> bool:
 
     # Pemeriksaan Privasi Komunitas
     if post_doc.get("community_visibility") == "private":
-        cid = post_doc.get("community_id")
         if not cid or not current_username:
             return False
         return _is_community_member(str(cid), current_username)
@@ -1162,8 +1277,9 @@ def _create_poll_post_from_request(user_info: dict, override_community: dict = N
             target_community = db.communities.find_one({'slug': community_slug_raw})
         if not target_community:
             return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
-        if not _is_community_member(str(target_community['_id']), user_info.get('username')):
-            return jsonify({'result': 'fail', 'msg': 'Anda harus bergabung dengan komunitas ini untuk membuat postingan di dalamnya.'}), 403
+        access_err = _check_community_posting_access(target_community, user_info.get('username'))
+        if access_err:
+            return access_err
 
     try:
         poll_data = _extract_poll_inputs_from_request(json_body=json_body, fallback_comment=comment_receive)
@@ -1486,8 +1602,9 @@ def posting():
             target_community = db.communities.find_one({'slug': community_slug_raw})
         if not target_community:
             return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
-        if not _is_community_member(str(target_community['_id']), user_info.get('username')):
-            return jsonify({'result': 'fail', 'msg': 'Anda harus bergabung dengan komunitas ini untuk membuat postingan di dalamnya.'}), 403
+        access_err = _check_community_posting_access(target_community, user_info.get('username'))
+        if access_err:
+            return access_err
 
     raw_files = []
     for key in ('images', 'images[]', 'file_give'):
@@ -1717,6 +1834,19 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
                 sync_closure=True,
             )
 
+    mod_comm_ids = set()
+    if current_username and posts:
+        comm_ids_in_batch = list({str(p.get('community_id')) for p in posts if p.get('community_id')})
+        if comm_ids_in_batch and hasattr(db, 'community_members'):
+            for cm in db.community_members.find({'community_id': {'$in': comm_ids_in_batch}, 'user_id': current_username}):
+                if cm.get('role') in COMMUNITY_MOD_ROLES:
+                    mod_comm_ids.add(str(cm.get('community_id')))
+        if comm_ids_in_batch and hasattr(db, 'communities'):
+            valid_cids = [ObjectId(c) for c in comm_ids_in_batch if ObjectId.is_valid(c)]
+            if valid_cids:
+                for cdoc in db.communities.find({'_id': {'$in': valid_cids}, 'creator_id': current_username}, {'_id': 1}):
+                    mod_comm_ids.add(str(cdoc['_id']))
+
     for post in posts:
         pid = str(post['_id'])
         post['_id'] = pid
@@ -1737,6 +1867,11 @@ def enrich_posts_metadata(posts, current_username, is_profile_view_for=None):
         post['is_edited'] = bool(post.get('is_edited', False))
         post['edited_at'] = (post.get('edited_at') or post.get('updated_at')) if post['is_edited'] else None
         post['edit_count'] = int(post.get('edit_count') or 0) if post['is_edited'] else 0
+        post['is_pinned'] = bool(post.get('is_pinned', False))
+        post['pinned_at'] = post.get('pinned_at') if post['is_pinned'] else None
+        post['pinned_by'] = post.get('pinned_by') if post['is_pinned'] else None
+        post_cid = str(post.get('community_id')) if post.get('community_id') else None
+        post['can_moderate_community'] = bool(post_cid and post_cid in mod_comm_ids)
         post['images'] = post.get('images') if isinstance(post.get('images'), list) else []
         post['hashtags'] = post.get('hashtags') if ('hashtags' in post and post.get('hashtags') is not None) else extract_hashtags(post.get('comment', ''))
         if post.get('post_type') == 'poll' and isinstance(post.get('poll'), dict):
@@ -2587,13 +2722,20 @@ def get_comments():
     active_cids = [str(c['_id']) for c in raw_comments if not c.get('is_deleted', False)]
     reactions_map = _batch_comment_reactions_metadata(active_cids, current_user, blocked_users=blocked_related)
 
+    comm_id = str(target_post.get('community_id')) if target_post.get('community_id') else None
+    can_moderate_comm = bool(comm_id and current_user and _can_moderate_community(comm_id, current_user))
+
     comments_list = []
     for c in raw_comments:
         cid = str(c['_id'])
         is_deleted = bool(c.get('is_deleted', False))
+        deleted_by_mod = bool(c.get('deleted_by_moderator', False))
         is_mine = (c.get('username') == current_user)
         # Sembunyikan konten asli jika komentar telah dihapus (soft delete)
-        content_display = "[Komentar ini telah dihapus oleh pengguna]" if is_deleted else c.get('content', '')
+        if is_deleted:
+            content_display = "[Komentar ini dihapus oleh moderator komunitas]" if deleted_by_mod else "[Komentar ini telah dihapus oleh pengguna]"
+        else:
+            content_display = c.get('content', '')
 
         rx_meta = (
             {'reaction_count': 0, 'reaction_counts': {}, 'my_reaction': None, 'has_reacted': False}
@@ -2612,7 +2754,10 @@ def get_comments():
             'created_at': c.get('created_at'),
             'updated_at': c.get('updated_at'),
             'is_deleted': is_deleted,
+            'deleted_by_moderator': deleted_by_mod,
+            'moderation_reason': c.get('moderation_reason') if (is_deleted and deleted_by_mod) else None,
             'is_mine': is_mine,
+            'can_moderate': can_moderate_comm,
             'reaction_count': rx_meta['reaction_count'],
             'reaction_counts': rx_meta['reaction_counts'],
             'my_reaction': rx_meta['my_reaction'],
@@ -2622,7 +2767,9 @@ def get_comments():
     return jsonify({
         'result': 'success',
         'msg': 'Comments fetched successfully',
-        'comments': comments_list
+        'comments': comments_list,
+        'can_moderate_community': can_moderate_comm,
+        'community_id': comm_id,
     }), 200
 
 
@@ -3543,6 +3690,14 @@ def change_username():
     db.reports.update_many({'target_type': 'user', 'target_id': current_username}, {'$set': {'target_id': new_username}})
     if hasattr(db, 'community_members'):
         db.community_members.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
+    if hasattr(db, 'communities'):
+        db.communities.update_many({'creator_id': current_username}, {'$set': {'creator_id': new_username}})
+    if hasattr(db, 'community_bans'):
+        db.community_bans.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
+        db.community_bans.update_many({'banned_by': current_username}, {'$set': {'banned_by': new_username}})
+    if hasattr(db, 'community_moderation_logs'):
+        db.community_moderation_logs.update_many({'actor_username': current_username}, {'$set': {'actor_username': new_username}})
+        db.community_moderation_logs.update_many({'target_user': current_username}, {'$set': {'target_user': new_username}})
     if hasattr(db, 'poll_votes'):
         db.poll_votes.update_many({'user_id': current_username}, {'$set': {'user_id': new_username}})
     if hasattr(db, 'post_edit_history'):
@@ -3863,9 +4018,11 @@ def delete_account():
     # 6. Hapus notifikasi
     db.notifications.delete_many({'$or': [{'recipient': current_username}, {'actor': current_username}]})
 
-    # 7. Hapus keanggotaan komunitas jika ada
+    # 7. Hapus keanggotaan & ban komunitas jika ada
     if hasattr(db, 'community_members'):
         db.community_members.delete_many({'user_id': current_username})
+    if hasattr(db, 'community_bans'):
+        db.community_bans.delete_many({'user_id': current_username})
 
     # 8. Hapus dokumen akun user
     db.users.delete_one({'username': current_username})
@@ -4281,6 +4438,7 @@ def submit_report():
     target_author = None
     snapshot = {}
 
+    community_id = None
     if target_type == 'user':
         if target_id == current_username:
             return jsonify({'result': 'fail', 'msg': 'You cannot report yourself'}), 400
@@ -4302,6 +4460,7 @@ def submit_report():
         if target_post.get('username') == current_username:
             return jsonify({'result': 'fail', 'msg': 'You cannot report your own post'}), 400
         target_author = target_post.get('username')
+        community_id = str(target_post.get('community_id')) if target_post.get('community_id') else None
         snapshot = {
             'author': target_author,
             'comment': target_post.get('comment', ''),
@@ -4318,9 +4477,14 @@ def submit_report():
         if target_comment.get('username') == current_username:
             return jsonify({'result': 'fail', 'msg': 'You cannot report your own comment'}), 400
         target_author = target_comment.get('username')
+        parent_post_id = str(target_comment.get('post_id') or '')
+        if parent_post_id and ObjectId.is_valid(parent_post_id):
+            parent_post = db.posts.find_one({'_id': ObjectId(parent_post_id)}, {'community_id': 1})
+            if parent_post and parent_post.get('community_id'):
+                community_id = str(parent_post.get('community_id'))
         snapshot = {
             'author': target_author,
-            'post_id': str(target_comment.get('post_id')),
+            'post_id': parent_post_id,
             'parent_comment_id': str(target_comment.get('parent_comment_id')) if target_comment.get('parent_comment_id') else None,
             'content': target_comment.get('content', ''),
             'created_at': target_comment.get('created_at', '')
@@ -4345,11 +4509,13 @@ def submit_report():
         'target_type': target_type,
         'target_id': target_id,
         'target_author': target_author,
+        'community_id': community_id,
         'target_snapshot': snapshot,
         'reason': reason,
         'reason_label': VALID_REPORT_REASONS[reason],
         'description': description,
         'status': 'pending',  # pending, under_review, resolved, rejected
+        'community_status': 'pending',
         'created_at': now_iso,
         'updated_at': now_iso,
         'assigned_admin': None,
@@ -5609,34 +5775,8 @@ def delete_post_endpoint(post_id=None):
     if post_doc.get('publication_status') == 'publishing':
         return jsonify({'result': 'fail', 'msg': 'Postingan sedang dalam proses publikasi, coba sesaat lagi.'}), 409
 
-    # Hapus dokumen post dari database
-    db.posts.delete_one({'_id': ObjectId(target_pid)})
-
-    # Bersihkan relasi dan dependensi postingan
-    db.bookmarks.delete_many({'post_id': target_pid})
-    if hasattr(db, 'bookmark_collection_items'):
-        db.bookmark_collection_items.delete_many({'post_id': target_pid})
-    if hasattr(db, 'feed_feedback'):
-        db.feed_feedback.delete_many({'post_id': target_pid})
-    db.likes.delete_many({'post_id': target_pid})
-    db.stars.delete_many({'post_id': target_pid})
-    db.thumbs.delete_many({'post_id': target_pid})
-    db.comments.delete_many({'post_id': target_pid})
-    if hasattr(db, 'comment_reactions'):
-        db.comment_reactions.delete_many({'post_id': target_pid})
-    if hasattr(db, 'post_impressions'):
-        db.post_impressions.delete_many({'post_id': target_pid})
-    if hasattr(db, 'poll_votes'):
-        db.poll_votes.delete_many({'poll_post_id': target_pid})
-    _cleanup_post_edit_history(target_pid)
-    db.posts.delete_many({'original_post_id': target_pid, 'post_type': 'repost'})
-    cleanup_notifications_for_post(target_pid)
-
-    # Hapus file gambar milik post ini jika bukan repost dan tidak direferensikan post lain
-    if post_doc.get('post_type') != 'repost':
-        for img in (post_doc.get('images') or []):
-            if isinstance(img, dict) and img.get('filename'):
-                safe_delete_post_image(img['filename'], check_db_refs=True)
+    # Hapus dokumen post dan seluruh dependensinya
+    _delete_post_with_cascade(post_doc)
 
     return jsonify({
         'result': 'success',
@@ -10234,8 +10374,9 @@ def _resolve_target_community_checked(comm_id_raw: str, comm_slug_raw: str, user
         comm = db.communities.find_one({'slug': slug_str})
     if not comm:
         return None, (jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404)
-    if not _is_community_member(str(comm['_id']), username):
-        return None, (jsonify({'result': 'fail', 'msg': 'Anda harus bergabung dengan komunitas ini untuk menjadwalkan postingan di dalamnya.'}), 403)
+    access_err = _check_community_posting_access(comm, username)
+    if access_err:
+        return None, access_err
     return comm, None
 
 

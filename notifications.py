@@ -220,6 +220,8 @@ def create_notification(
             message = "mengundang Anda bergabung ke komunitas."
         elif notif_type == 'community_request_approved':
             message = "menyetujui permintaan bergabung Anda ke komunitas."
+        elif notif_type == 'community_moderation':
+            message = "melakukan tindakan moderasi di komunitas."
         elif notif_type == 'poll_vote':
             message = "memberikan suara pada polling Anda."
         elif notif_type == 'poll_closed':
