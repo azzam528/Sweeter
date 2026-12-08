@@ -241,16 +241,33 @@
           </div>
 
           <!-- Detail Sub-Tabs -->
-          <div class="px-space-lg border-t border-surface-container flex items-center gap-space-lg">
-            <button id="cdtab-posts" onclick="switch_community_detail_tab('posts')" class="comm-dtab py-3 font-label-md text-label-md text-primary font-bold border-b-2 border-primary-container bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer">
+          <div class="px-space-lg border-t border-surface-container flex items-center gap-space-lg overflow-x-auto no-scrollbar">
+            <button id="cdtab-posts" onclick="switch_community_detail_tab('posts')" class="comm-dtab py-3 font-label-md text-label-md text-primary font-bold border-b-2 border-primary-container bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer shrink-0">
               Postingan
             </button>
-            <button id="cdtab-members" onclick="switch_community_detail_tab('members')" class="comm-dtab py-3 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer">
+            <button id="cdtab-members" onclick="switch_community_detail_tab('members')" class="comm-dtab py-3 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer shrink-0">
               Anggota
             </button>
-            <button id="cdtab-requests" onclick="switch_community_detail_tab('requests')" class="comm-dtab hidden py-3 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer">
+            <button id="cdtab-rules" onclick="switch_community_detail_tab('rules')" class="comm-dtab py-3 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer shrink-0 inline-flex items-center gap-1.5">
+              <span>Aturan</span>
+              <span id="cdtab-rules-count" class="hidden px-1.5 py-0.5 rounded-full bg-surface-container text-[10px] font-bold">0</span>
+            </button>
+            <button id="cdtab-requests" onclick="switch_community_detail_tab('requests')" class="comm-dtab hidden py-3 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer shrink-0">
               Permintaan &amp; Undangan
             </button>
+            <button id="cdtab-moderation" onclick="switch_community_detail_tab('moderation')" class="comm-dtab hidden py-3 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent bg-transparent border-t-0 border-l-0 border-r-0 cursor-pointer shrink-0 inline-flex items-center gap-1.5">
+              <span class="material-symbols-outlined text-[16px]">shield</span>
+              <span>Moderasi</span>
+              <span id="cdtab-mod-badge" class="hidden px-1.5 py-0.5 rounded-full bg-error-container text-on-error-container text-[10px] font-bold">0</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Banned Banner -->
+        <section id="comm-banned-banner" class="hidden bg-error-container/80 text-on-error-container rounded-xl p-space-md shadow-sm flex items-start gap-2.5">
+          <span class="material-symbols-outlined text-[20px] shrink-0 mt-0.5">gavel</span>
+          <div class="text-sm leading-relaxed">
+            <strong>Anda diblokir (banned) dari komunitas ini.</strong> Anda tidak dapat memposting, berkomentar, memberikan reaksi, atau bergabung kembali dengan komunitas ini.
           </div>
         </section>
 
@@ -271,12 +288,23 @@
               <div id="comm-post-image-preview" class="hidden mt-space-sm">
                 <div id="comm-post-preview-grid" class="composer-preview-grid"></div>
               </div>
+              <div id="comm-composer-rules-panel" class="hidden mt-space-sm p-3 rounded-lg bg-surface-container-low border border-outline-variant/40 text-xs">
+                <div class="font-bold text-on-surface mb-1 flex items-center gap-1">
+                  <span class="material-symbols-outlined text-[15px] text-primary">gavel</span>
+                  <span>Aturan Komunitas</span>
+                </div>
+                <div id="comm-composer-rules-list" class="flex flex-col gap-1 text-on-surface-variant"></div>
+              </div>
               <div class="flex items-center justify-between mt-space-sm pt-space-xs border-t border-surface-container/60">
                 <div class="flex items-center gap-2">
                   <input id="comm-post-image-input" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple class="hidden" onchange="handle_community_image_select(this)"/>
                   <button type="button" onclick="$('#comm-post-image-input').click()" class="px-space-sm py-1.5 rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-primary border-0 bg-transparent cursor-pointer flex items-center gap-1 font-label-sm text-label-sm">
                     <span class="material-symbols-outlined text-[18px]">image</span>
                     <span>Gambar</span>
+                  </button>
+                  <button type="button" id="comm-composer-rules-btn" onclick="toggle_composer_rules_panel()" class="px-space-sm py-1.5 rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-primary border-0 bg-transparent cursor-pointer flex items-center gap-1 font-label-sm text-label-sm">
+                    <span class="material-symbols-outlined text-[18px]">policy</span>
+                    <span>Aturan</span>
                   </button>
                 </div>
                 <button type="button" id="comm-post-submit-btn" onclick="submit_community_post()" class="px-space-lg py-space-xs bg-primary-container text-on-primary font-label-md text-label-md rounded-full hover:bg-primary border-0 cursor-pointer shadow-sm">
@@ -300,6 +328,20 @@
           <div id="community-members-box" class="flex flex-col gap-space-sm"></div>
         </div>
 
+        <div id="comm-panel-rules" class="hidden flex flex-col gap-space-md">
+          <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex items-center justify-between gap-2">
+            <div>
+              <h3 class="font-headline-sm text-headline-sm font-bold text-on-surface m-0">Aturan Komunitas</h3>
+              <p class="font-caption text-caption text-on-surface-variant m-0 mt-0.5">Pedoman perilaku anggota dalam komunitas ini.</p>
+            </div>
+            <button id="comm-add-rule-btn" type="button" onclick="open_community_rule_modal()" class="hidden px-4 py-2 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm border-0 cursor-pointer hover:bg-primary inline-flex items-center gap-1">
+              <span class="material-symbols-outlined text-[16px]">add</span>
+              <span>Tambah Aturan</span>
+            </button>
+          </div>
+          <div id="community-rules-box" class="flex flex-col gap-space-sm"></div>
+        </div>
+
         <div id="comm-panel-requests" class="hidden flex flex-col gap-space-md">
           <!-- Invite User Form -->
           <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm">
@@ -311,6 +353,28 @@
             </form>
           </div>
           <div id="community-requests-box" class="flex flex-col gap-space-sm"></div>
+        </div>
+
+        <div id="comm-panel-moderation" class="hidden flex flex-col gap-space-md">
+          <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="modsub-reports" type="button" onclick="switch_community_mod_subtab('reports')" class="comm-mod-subtab px-3.5 py-1.5 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm border-0 cursor-pointer">Antrean Laporan</button>
+              <button id="modsub-bans" type="button" onclick="switch_community_mod_subtab('bans')" class="comm-mod-subtab px-3.5 py-1.5 rounded-full bg-surface-container text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Daftar Ban</button>
+              <button id="modsub-logs" type="button" onclick="switch_community_mod_subtab('logs')" class="comm-mod-subtab px-3.5 py-1.5 rounded-full bg-surface-container text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Riwayat Moderasi</button>
+            </div>
+            <div id="mod-report-status-filter-wrap" class="flex items-center gap-1.5">
+              <select id="mod-report-status-filter" onchange="load_community_moderation_reports()" class="px-3 py-1.5 rounded-full bg-surface-container-low border border-outline-variant/40 font-label-sm text-label-sm">
+                <option value="all">Semua Status</option>
+                <option value="pending" selected>Pending</option>
+                <option value="reviewed">Reviewed</option>
+                <option value="resolved">Resolved</option>
+                <option value="dismissed">Dismissed</option>
+              </select>
+            </div>
+          </div>
+          <div id="comm-mod-reports-box" class="flex flex-col gap-space-sm"></div>
+          <div id="comm-mod-bans-box" class="hidden flex flex-col gap-space-sm"></div>
+          <div id="comm-mod-logs-box" class="hidden flex flex-col gap-space-sm"></div>
         </div>
 
       </div>
@@ -329,16 +393,23 @@
           Dibuat pada {{ community.created_at[:10] if community.created_at else '-' }} · @{{ community.creator_id | e }}
         </p>
       </div>
+      <div id="comm-sidebar-rules-card" class="p-space-lg bg-surface-container-lowest rounded-xl shadow-[0_4px_16px_-2px_rgba(88,48,48,0.03)]">
+        <div class="flex items-center justify-between mb-space-sm">
+          <h3 class="font-headline-sm text-headline-sm text-on-surface m-0">Aturan Komunitas</h3>
+          <button type="button" onclick="switch_community_detail_tab('rules')" class="text-xs font-semibold text-primary bg-transparent border-0 cursor-pointer hover:underline">Lihat semua</button>
+        </div>
+        <div id="comm-sidebar-rules-list" class="flex flex-col gap-2 text-xs text-on-surface-variant"></div>
+      </div>
     </div>
   </aside>
 
 </div>
 
-<!-- ===== EDIT COMMUNITY MODAL ===== -->
+<!-- ===== COMMUNITY SETTINGS MODAL (OWNER ONLY) ===== -->
 <div id="edit-community-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onclick="if(event.target===this) $('#edit-community-modal').addClass('hidden')">
   <div class="bg-surface-container-lowest w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
     <div class="px-space-lg py-space-md border-b border-surface-container flex items-center justify-between">
-      <h2 class="font-headline-sm text-headline-sm font-bold text-on-surface m-0">Edit Komunitas</h2>
+      <h2 class="font-headline-sm text-headline-sm font-bold text-on-surface m-0">Community Settings</h2>
       <button type="button" onclick="$('#edit-community-modal').addClass('hidden')" class="w-8 h-8 rounded-full hover:bg-surface-container flex items-center justify-center border-0 bg-transparent cursor-pointer">
         <span class="material-symbols-outlined text-[20px]">close</span>
       </button>
@@ -370,11 +441,67 @@
           <input id="edit-comm-cover" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" class="w-full text-xs"/>
         </div>
       </div>
-      <div class="flex items-center justify-end gap-2 pt-2 border-t border-surface-container">
-        <button type="button" onclick="$('#edit-community-modal').addClass('hidden')" class="px-4 py-2 rounded-full bg-surface-container text-on-surface font-label-md text-label-md border-0 cursor-pointer">Batal</button>
-        <button type="submit" class="px-5 py-2 rounded-full bg-primary-container text-on-primary font-label-md text-label-md border-0 cursor-pointer hover:bg-primary">Simpan Perubahan</button>
+      <div class="flex items-center justify-between pt-2 border-t border-surface-container">
+        <button type="button" onclick="$('#edit-community-modal').addClass('hidden'); switch_community_detail_tab('rules');" class="px-3.5 py-2 rounded-full bg-surface-container text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Kelola Aturan</button>
+        <div class="flex items-center gap-2">
+          <button type="button" onclick="$('#edit-community-modal').addClass('hidden')" class="px-4 py-2 rounded-full bg-surface-container text-on-surface font-label-md text-label-md border-0 cursor-pointer">Batal</button>
+          <button type="submit" class="px-5 py-2 rounded-full bg-primary-container text-on-primary font-label-md text-label-md border-0 cursor-pointer hover:bg-primary">Simpan Perubahan</button>
+        </div>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- ===== COMMUNITY RULE CREATE / EDIT MODAL (OWNER ONLY) ===== -->
+<div id="comm-rule-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onclick="if(event.target===this) $('#comm-rule-modal').addClass('hidden')">
+  <div class="bg-surface-container-lowest w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col">
+    <div class="px-space-lg py-space-md border-b border-surface-container flex items-center justify-between">
+      <h2 id="comm-rule-modal-title" class="font-headline-sm text-headline-sm font-bold text-on-surface m-0">Tambah Aturan Komunitas</h2>
+      <button type="button" onclick="$('#comm-rule-modal').addClass('hidden')" class="w-8 h-8 rounded-full hover:bg-surface-container flex items-center justify-center border-0 bg-transparent cursor-pointer">
+        <span class="material-symbols-outlined text-[20px]">close</span>
+      </button>
+    </div>
+    <form onsubmit="submit_community_rule_form(event)" class="p-space-lg flex flex-col gap-space-md">
+      <input type="hidden" id="comm-rule-edit-id" value=""/>
+      <div>
+        <label class="block font-label-md text-label-md text-on-surface mb-1">Judul Aturan</label>
+        <input id="comm-rule-title-input" type="text" required minlength="3" maxlength="100" placeholder="Mis. Hormati sesama anggota"
+               class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 font-body-sm text-body-sm"/>
+      </div>
+      <div>
+        <label class="block font-label-md text-label-md text-on-surface mb-1">Penjelasan (Opsional)</label>
+        <textarea id="comm-rule-desc-input" rows="3" maxlength="500" placeholder="Jelaskan detail aturan ini..."
+                  class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 font-body-sm text-body-sm resize-none"></textarea>
+      </div>
+      <div class="flex items-center justify-end gap-2 pt-2 border-t border-surface-container">
+        <button type="button" onclick="$('#comm-rule-modal').addClass('hidden')" class="px-4 py-2 rounded-full bg-surface-container text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Batal</button>
+        <button type="submit" class="px-5 py-2 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm border-0 cursor-pointer hover:bg-primary">Simpan Aturan</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ===== MODERATION CONFIRMATION DIALOG ===== -->
+<div id="comm-mod-confirm-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onclick="if(event.target===this) close_mod_confirm_modal()">
+  <div class="bg-surface-container-lowest w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col">
+    <div class="px-space-lg py-space-md border-b border-surface-container flex items-center justify-between">
+      <h2 id="mod-confirm-title" class="font-headline-sm text-headline-sm font-bold text-on-surface m-0">Konfirmasi Tindakan Moderasi</h2>
+      <button type="button" onclick="close_mod_confirm_modal()" class="w-8 h-8 rounded-full hover:bg-surface-container flex items-center justify-center border-0 bg-transparent cursor-pointer">
+        <span class="material-symbols-outlined text-[20px]">close</span>
+      </button>
+    </div>
+    <div class="p-space-lg flex flex-col gap-3">
+      <p id="mod-confirm-message" class="font-body-sm text-body-sm text-on-surface m-0 leading-relaxed"></p>
+      <div id="mod-confirm-reason-wrap" class="hidden">
+        <label class="block font-label-sm text-label-sm text-on-surface mb-1">Alasan Tindakan (Opsional)</label>
+        <textarea id="mod-confirm-reason" rows="2" maxlength="300" placeholder="Tuliskan alasan moderasi (tercatat di riwayat moderasi)..."
+                  class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 font-body-sm text-body-sm resize-none"></textarea>
+      </div>
+      <div class="flex items-center justify-end gap-2 pt-2 border-t border-surface-container">
+        <button type="button" onclick="close_mod_confirm_modal()" class="px-4 py-2 rounded-full bg-surface-container text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Batal</button>
+        <button type="button" id="mod-confirm-submit-btn" class="px-5 py-2 rounded-full bg-error text-on-error font-label-sm text-label-sm border-0 cursor-pointer">Konfirmasi</button>
+      </div>
+    </div>
   </div>
 </div>
 

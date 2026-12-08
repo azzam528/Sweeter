@@ -7110,14 +7110,20 @@ def _resolve_community(identifier: str):
 
 
 def _serialize_community(doc: dict, current_username: str = None) -> dict:
-    """Menserialisasi dokumen komunitas lengkap dengan status keanggotaan pengguna aktif."""
+    """Menserialisasi dokumen komunitas lengkap dengan status keanggotaan, peran, dan aturan."""
     cid = str(doc["_id"])
     membership = _get_community_membership(cid, current_username) if current_username else None
     is_member = bool(membership)
     my_role = membership.get("role") if membership else None
+    is_owner = bool(current_username and (doc.get("creator_id") == current_username or my_role in ("creator", "owner")))
+    if is_owner and not my_role:
+        my_role = "creator"
+    is_moderator = (my_role == "moderator")
+    can_manage = bool(is_owner or is_moderator)
+    is_banned = _is_community_banned(cid, current_username) if current_username else False
 
     my_request_status = "none"
-    if current_username and not is_member:
+    if current_username and not is_member and not is_banned:
         pending_inv = db.community_requests.find_one({
             "community_id": cid,
             "user_id": current_username,
@@ -7136,6 +7142,18 @@ def _serialize_community(doc: dict, current_username: str = None) -> dict:
             if pending_req:
                 my_request_status = "pending_request"
 
+    rules = [r for r in (doc.get("rules") or []) if isinstance(r, dict)]
+    pinned_count = 0
+    if hasattr(db, "posts"):
+        pinned_count = db.posts.count_documents({"$and": [{"community_id": cid}, PUBLISHED_POST_FILTER, {"is_pinned": True}]})
+
+    pending_reports_count = 0
+    if can_manage and hasattr(db, "reports"):
+        pending_reports_count = db.reports.count_documents({
+            "community_id": cid,
+            "status": {"$in": ["pending", "under_review"]},
+        })
+
     return {
         "_id": cid,
         "name": doc.get("name", ""),
@@ -7146,11 +7164,18 @@ def _serialize_community(doc: dict, current_username: str = None) -> dict:
         "cover_image": doc.get("cover_image"),
         "creator_id": doc.get("creator_id", ""),
         "member_count": int(doc.get("member_count", 0)),
+        "rules": rules,
+        "rules_count": len(rules),
+        "pinned_count": pinned_count,
+        "pending_reports_count": pending_reports_count,
         "created_at": doc.get("created_at", ""),
         "updated_at": doc.get("updated_at", ""),
         "is_member": is_member,
+        "is_banned": is_banned,
         "my_role": my_role,
-        "can_manage": my_role in ("creator", "moderator"),
+        "is_owner": is_owner,
+        "is_moderator": is_moderator,
+        "can_manage": can_manage,
         "my_request_status": my_request_status,
     }
 
@@ -7449,9 +7474,8 @@ def update_community_api(identifier):
         return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
 
     cid = str(comm_doc['_id'])
-    membership = _get_community_membership(cid, current_username)
-    if not membership or membership.get('role') not in ('creator', 'moderator'):
-        return jsonify({'result': 'fail', 'msg': 'Anda tidak memiliki izin mengelola komunitas ini.'}), 403
+    if not _is_community_owner(comm_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Hanya pemilik (Owner) komunitas yang dapat mengubah pengaturan komunitas.'}), 403
 
     json_body = request.get_json(silent=True) if request.is_json else None
     src = json_body if json_body is not None else request.form
@@ -7553,27 +7577,15 @@ def delete_community_api(identifier):
     db.communities.delete_one({'_id': comm_doc['_id']})
     db.community_members.delete_many({'community_id': cid})
     db.community_requests.delete_many({'community_id': cid})
-    db.posts.delete_many({'community_id': cid})
+    if hasattr(db, 'community_bans'):
+        db.community_bans.delete_many({'community_id': cid})
+    if hasattr(db, 'community_moderation_logs'):
+        db.community_moderation_logs.delete_many({'community_id': cid})
+    if hasattr(db, 'reports'):
+        db.reports.delete_many({'community_id': cid})
 
     for p in comm_posts:
-        pid_str = str(p['_id'])
-        db.bookmarks.delete_many({'post_id': pid_str})
-        if hasattr(db, 'bookmark_collection_items'):
-            db.bookmark_collection_items.delete_many({'post_id': pid_str})
-        if hasattr(db, 'feed_feedback'):
-            db.feed_feedback.delete_many({'post_id': pid_str})
-        db.likes.delete_many({'post_id': pid_str})
-        db.stars.delete_many({'post_id': pid_str})
-        db.thumbs.delete_many({'post_id': pid_str})
-        db.comments.delete_many({'post_id': pid_str})
-        if hasattr(db, 'poll_votes'):
-            db.poll_votes.delete_many({'poll_post_id': pid_str})
-        _cleanup_post_edit_history(pid_str)
-        cleanup_notifications_for_post(pid_str)
-        if p.get('post_type') != 'repost':
-            for img in (p.get('images') or []):
-                if isinstance(img, dict) and img.get('filename'):
-                    safe_delete_post_image(img['filename'], check_db_refs=True)
+        _delete_post_with_cascade(p)
 
     for key in ('profile_image', 'cover_image'):
         img_obj = comm_doc.get(key)
@@ -7600,6 +7612,12 @@ def join_community_api(identifier):
         return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
 
     cid = str(comm_doc['_id'])
+    if _is_community_banned(cid, current_username):
+        return jsonify({
+            'result': 'fail',
+            'code': 'COMMUNITY_BANNED',
+            'msg': 'Anda telah diblokir (banned) dari komunitas ini dan tidak dapat bergabung kembali.'
+        }), 403
     if _is_community_member(cid, current_username):
         return jsonify({'result': 'fail', 'msg': 'Anda sudah menjadi anggota komunitas ini.'}), 409
 
@@ -7695,6 +7713,12 @@ def request_join_community_api(identifier):
         return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
 
     cid = str(comm_doc['_id'])
+    if _is_community_banned(cid, current_username):
+        return jsonify({
+            'result': 'fail',
+            'code': 'COMMUNITY_BANNED',
+            'msg': 'Anda telah diblokir (banned) dari komunitas ini dan tidak dapat mengajukan permintaan bergabung.'
+        }), 403
     if _is_community_member(cid, current_username):
         return jsonify({'result': 'fail', 'msg': 'Anda sudah menjadi anggota komunitas ini.'}), 409
 
@@ -7811,6 +7835,9 @@ def invite_to_community_api(identifier):
     target_user = db.users.find_one({'username': target_username})
     if not target_user:
         return jsonify({'result': 'fail', 'msg': 'Pengguna tidak ditemukan.'}), 404
+
+    if _is_community_banned(cid, target_username):
+        return jsonify({'result': 'fail', 'msg': f'@{target_username} sedang diblokir (banned) dari komunitas ini.'}), 403
 
     if _is_community_member(cid, target_username):
         return jsonify({'result': 'fail', 'msg': f'@{target_username} sudah menjadi anggota komunitas ini.'}), 409
@@ -7980,6 +8007,9 @@ def approve_community_request_api(identifier, target_username):
     if not req_doc:
         return jsonify({'result': 'fail', 'msg': 'Permintaan bergabung tidak ditemukan.'}), 404
 
+    if _is_community_banned(cid, target_username):
+        return jsonify({'result': 'fail', 'msg': f'@{target_username} sedang diblokir (banned) dari komunitas ini. Unban terlebih dahulu sebelum menyetujui.'}), 403
+
     now_iso = datetime.now(timezone.utc).isoformat()
     if not _is_community_member(cid, target_username):
         db.community_members.insert_one({
@@ -8100,13 +8130,34 @@ def remove_community_member_api(identifier, target_username):
     if not target_m:
         return jsonify({'result': 'fail', 'msg': 'Anggota tidak ditemukan.'}), 404
 
-    if target_m.get('role') == 'creator':
-        return jsonify({'result': 'fail', 'msg': 'Pembuat komunitas tidak dapat dikeluarkan.'}), 400
+    if target_m.get('role') in ('creator', 'owner') or comm_doc.get('creator_id') == target_username:
+        return jsonify({'result': 'fail', 'msg': 'Pemilik komunitas tidak dapat dikeluarkan.'}), 400
     if actor_m.get('role') == 'moderator' and target_m.get('role') == 'moderator':
-        return jsonify({'result': 'fail', 'msg': 'Hanya pembuat komunitas yang dapat mengeluarkan moderator.'}), 403
+        return jsonify({'result': 'fail', 'msg': 'Hanya pemilik komunitas yang dapat mengeluarkan moderator.'}), 403
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    reason = ((json_body.get('reason') if json_body else request.form.get('reason', '')) or '').strip()[:300]
 
     db.community_members.delete_one({'community_id': cid, 'user_id': target_username})
     _sync_community_member_count(cid)
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='kick_member',
+        target_type='user',
+        target_id=target_username,
+        target_user=target_username,
+        reason=reason,
+        details={'previous_role': target_m.get('role', 'member')},
+    )
+    if target_username != current_username:
+        msg_reason = f" Alasan: {reason}" if reason else ""
+        create_notification(
+            recipient=target_username,
+            actor=current_username,
+            notif_type='community_moderation',
+            message=f"mengeluarkan Anda dari komunitas {comm_doc.get('name', '')}.{msg_reason}",
+        )
     return jsonify({
         'result': 'success',
         'msg': f'@{target_username} telah dikeluarkan dari komunitas.',
@@ -8116,7 +8167,7 @@ def remove_community_member_api(identifier, target_username):
 
 @app.route('/api/communities/<identifier>/members/<target_username>/role', methods=['POST'])
 def update_community_member_role_api(identifier, target_username):
-    """Mengubah peran anggota menjadi 'moderator' atau 'member' (khusus creator)."""
+    """Mengubah peran anggota menjadi 'moderator' atau 'member' (khusus owner)."""
     payload = get_current_user_from_token()
     if not payload:
         return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
@@ -8126,8 +8177,11 @@ def update_community_member_role_api(identifier, target_username):
     if not comm_doc:
         return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
 
-    if comm_doc.get('creator_id') != current_username:
-        return jsonify({'result': 'fail', 'msg': 'Hanya pembuat komunitas yang dapat mengubah peran anggota.'}), 403
+    if not _is_community_owner(comm_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Hanya pemilik (Owner) komunitas yang dapat mengubah peran anggota.'}), 403
+
+    if target_username == current_username:
+        return jsonify({'result': 'fail', 'msg': 'Anda tidak dapat mengubah peran diri sendiri.'}), 400
 
     json_body = request.get_json(silent=True) if request.is_json else None
     new_role = ((json_body.get('role') if json_body else request.form.get('role', '')) or '').strip().lower()
@@ -8138,12 +8192,28 @@ def update_community_member_role_api(identifier, target_username):
     target_m = _get_community_membership(cid, target_username)
     if not target_m:
         return jsonify({'result': 'fail', 'msg': 'Anggota tidak ditemukan.'}), 404
-    if target_m.get('role') == 'creator':
-        return jsonify({'result': 'fail', 'msg': 'Peran pembuat komunitas tidak dapat diturunkan.'}), 400
+    if target_m.get('role') in ('creator', 'owner') or comm_doc.get('creator_id') == target_username:
+        return jsonify({'result': 'fail', 'msg': 'Peran pemilik komunitas tidak dapat diturunkan.'}), 400
 
+    old_role = target_m.get('role', 'member')
     db.community_members.update_one(
         {'community_id': cid, 'user_id': target_username},
         {'$set': {'role': new_role}}
+    )
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='role_change',
+        target_type='user',
+        target_id=target_username,
+        target_user=target_username,
+        details={'old_role': old_role, 'new_role': new_role},
+    )
+    create_notification(
+        recipient=target_username,
+        actor=current_username,
+        notif_type='community_moderation',
+        message=f"mengubah peran Anda di komunitas {comm_doc.get('name', '')} menjadi {'Moderator' if new_role == 'moderator' else 'Member'}.",
     )
     return jsonify({'result': 'success', 'msg': f'Peran @{target_username} diperbarui menjadi {new_role}.'}), 200
 
@@ -8174,7 +8244,6 @@ def community_posts_api(identifier):
         except ValueError:
             return jsonify({'result': 'fail', 'msg': 'Invalid limit parameter'}), 400
 
-        query = {'$and': [{'community_id': cid}, PUBLISHED_POST_FILTER]}
         if cursor:
             if not ObjectId.is_valid(cursor):
                 return jsonify({'result': 'fail', 'msg': 'Invalid cursor parameter'}), 400
@@ -8185,18 +8254,34 @@ def community_posts_api(identifier):
                 '$and': [
                     {'community_id': cid},
                     PUBLISHED_POST_FILTER,
+                    {'is_pinned': {'$ne': True}},
                     {'$or': [
                         {'date': {'$lt': anchor.get('date', '')}},
                         {'date': anchor.get('date', ''), '_id': {'$lt': anchor['_id']}},
                     ]}
                 ]
             }
+            regular_docs = list(db.posts.find(query).sort([('date', -1), ('_id', -1)]).limit(limit + 1))
+            has_more = len(regular_docs) > limit
+            regular_docs = regular_docs[:limit]
+            docs = regular_docs
+        else:
+            pinned_docs = list(
+                db.posts.find({'$and': [{'community_id': cid}, PUBLISHED_POST_FILTER, {'is_pinned': True}]})
+                .sort([('pinned_at', -1), ('_id', -1)])
+                .limit(MAX_PINNED_COMMUNITY_POSTS)
+            )
+            regular_docs = list(
+                db.posts.find({'$and': [{'community_id': cid}, PUBLISHED_POST_FILTER, {'is_pinned': {'$ne': True}}]})
+                .sort([('date', -1), ('_id', -1)])
+                .limit(limit + 1)
+            )
+            has_more = len(regular_docs) > limit
+            regular_docs = regular_docs[:limit]
+            docs = pinned_docs + regular_docs
 
-        docs = list(db.posts.find(query).sort([('date', -1), ('_id', -1)]).limit(limit + 1))
-        has_more = len(docs) > limit
-        docs = docs[:limit]
         posts = enrich_posts_metadata(docs, current_username)
-        next_cursor = str(posts[-1]['_id']) if has_more else None
+        next_cursor = str(regular_docs[-1]['_id']) if (has_more and regular_docs) else None
         return jsonify({
             'result': 'success',
             'posts': posts,
@@ -8204,9 +8289,10 @@ def community_posts_api(identifier):
             'next_cursor': next_cursor,
         }), 200
 
-    # POST: membuat postingan ke dalam komunitas (wajib member)
-    if not is_member:
-        return jsonify({'result': 'fail', 'msg': 'Anda harus bergabung dengan komunitas ini untuk membuat postingan.'}), 403
+    # POST: membuat postingan ke dalam komunitas (wajib member dan tidak di-ban)
+    access_err = _check_community_posting_access(comm_doc, current_username)
+    if access_err:
+        return access_err
 
     user_info = db.users.find_one({'username': current_username})
     if not user_info:
@@ -8271,6 +8357,703 @@ def community_posts_api(identifier):
         for img in saved_images:
             safe_delete_post_image(img.get('filename'), check_db_refs=False)
         return jsonify({'result': 'fail', 'msg': f'Gagal membuat postingan komunitas: {exc}'}), 500
+
+
+# ==========================================
+# COMMUNITY RULES & MODERATION ENDPOINTS
+# ==========================================
+
+COMMUNITY_REPORT_STATUS_TO_CANONICAL = {
+    'pending': 'pending',
+    'reviewed': 'under_review',
+    'under_review': 'under_review',
+    'resolved': 'resolved',
+    'dismissed': 'rejected',
+    'rejected': 'rejected',
+}
+
+COMMUNITY_REPORT_CANONICAL_TO_DISPLAY = {
+    'pending': 'pending',
+    'under_review': 'reviewed',
+    'resolved': 'resolved',
+    'rejected': 'dismissed',
+}
+
+
+def _require_community_moderator_ctx(identifier, owner_only=False):
+    """Helper validasi autentikasi dan otorisasi komunitas (owner atau moderator)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return None, None, None, (jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401)
+    current_username = payload.get('id')
+    comm_doc = _resolve_community(identifier)
+    if not comm_doc:
+        return None, None, None, (jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404)
+    cid = str(comm_doc['_id'])
+    if owner_only:
+        if not _is_community_owner(comm_doc, current_username):
+            return None, None, None, (jsonify({'result': 'fail', 'msg': 'Hanya pemilik (Owner) komunitas yang memiliki izin melakukan tindakan ini.'}), 403)
+    else:
+        if not _can_moderate_community(cid, current_username, comm_doc):
+            return None, None, None, (jsonify({'result': 'fail', 'msg': 'Hanya owner atau moderator komunitas yang memiliki izin melakukan tindakan ini.'}), 403)
+    return current_username, comm_doc, cid, None
+
+
+@app.route('/api/communities/<identifier>/rules', methods=['GET', 'POST'])
+def community_rules_api(identifier):
+    """Mengambil atau menambahkan aturan komunitas (create khusus Owner)."""
+    payload = get_current_user_from_token()
+    if not payload:
+        return jsonify({'result': 'fail', 'msg': 'Authentication required'}), 401
+    current_username = payload.get('id')
+    comm_doc = _resolve_community(identifier)
+    if not comm_doc:
+        return jsonify({'result': 'fail', 'msg': 'Komunitas tidak ditemukan.'}), 404
+    cid = str(comm_doc['_id'])
+
+    if request.method == 'GET':
+        if comm_doc.get('visibility') == 'private' and not _is_community_member(cid, current_username):
+            return jsonify({'result': 'fail', 'msg': 'Aturan komunitas privat hanya dapat dilihat oleh anggota.'}), 403
+        rules = [r for r in (comm_doc.get('rules') or []) if isinstance(r, dict)]
+        return jsonify({'result': 'success', 'rules': rules}), 200
+
+    # POST: tambah aturan baru (khusus Owner)
+    if not _is_community_owner(comm_doc, current_username):
+        return jsonify({'result': 'fail', 'msg': 'Hanya pemilik (Owner) komunitas yang dapat membuat aturan.'}), 403
+
+    existing_rules = [r for r in (comm_doc.get('rules') or []) if isinstance(r, dict)]
+    if len(existing_rules) >= MAX_COMMUNITY_RULES:
+        return jsonify({'result': 'fail', 'msg': f'Maksimal {MAX_COMMUNITY_RULES} aturan per komunitas.'}), 400
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    src = json_body if json_body is not None else request.form
+    title = (src.get('title') or '').strip()
+    description = (src.get('description') or '').strip()
+    if len(title) < 3 or len(title) > COMMUNITY_RULE_TITLE_MAX:
+        return jsonify({'result': 'fail', 'msg': f'Judul aturan harus 3–{COMMUNITY_RULE_TITLE_MAX} karakter.'}), 400
+    if len(description) > COMMUNITY_RULE_DESC_MAX:
+        return jsonify({'result': 'fail', 'msg': f'Deskripsi aturan maksimal {COMMUNITY_RULE_DESC_MAX} karakter.'}), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_rule = {
+        'id': uuid.uuid4().hex[:12],
+        'title': title,
+        'description': description,
+        'order': len(existing_rules) + 1,
+        'created_by': current_username,
+        'created_at': now_iso,
+        'updated_at': now_iso,
+    }
+    updated_rules = existing_rules + [new_rule]
+    db.communities.update_one({'_id': comm_doc['_id']}, {'$set': {'rules': updated_rules, 'updated_at': now_iso}})
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='rule_create',
+        target_type='rule',
+        target_id=new_rule['id'],
+        details={'title': title},
+    )
+    return jsonify({'result': 'success', 'msg': 'Aturan komunitas berhasil ditambahkan.', 'rule': new_rule, 'rules': updated_rules}), 201
+
+
+@app.route('/api/communities/<identifier>/rules/<rule_id>', methods=['PUT', 'POST'])
+@app.route('/api/communities/<identifier>/rules/<rule_id>/delete', methods=['POST', 'DELETE'])
+def community_rule_item_api(identifier, rule_id):
+    """Mengedit atau menghapus satu aturan komunitas (khusus Owner, tanpa menghapus konten lama)."""
+    is_delete = request.path.endswith('/delete') or request.method == 'DELETE'
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=True)
+    if err_resp:
+        return err_resp
+
+    rules = [dict(r) for r in (comm_doc.get('rules') or []) if isinstance(r, dict)]
+    idx = next((i for i, r in enumerate(rules) if r.get('id') == rule_id), None)
+    if idx is None:
+        return jsonify({'result': 'fail', 'msg': 'Aturan komunitas tidak ditemukan.'}), 404
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if is_delete:
+        removed = rules.pop(idx)
+        for i, r in enumerate(rules):
+            r['order'] = i + 1
+        db.communities.update_one({'_id': comm_doc['_id']}, {'$set': {'rules': rules, 'updated_at': now_iso}})
+        _log_community_moderation(
+            community_id=cid,
+            actor_username=current_username,
+            action_type='rule_delete',
+            target_type='rule',
+            target_id=rule_id,
+            details={'title': removed.get('title', '')},
+        )
+        return jsonify({'result': 'success', 'msg': 'Aturan berhasil dihapus.', 'rules': rules}), 200
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    src = json_body if json_body is not None else request.form
+    rule = rules[idx]
+    if 'title' in src and src.get('title') is not None:
+        title = str(src.get('title')).strip()
+        if len(title) < 3 or len(title) > COMMUNITY_RULE_TITLE_MAX:
+            return jsonify({'result': 'fail', 'msg': f'Judul aturan harus 3–{COMMUNITY_RULE_TITLE_MAX} karakter.'}), 400
+        rule['title'] = title
+    if 'description' in src and src.get('description') is not None:
+        desc = str(src.get('description')).strip()
+        if len(desc) > COMMUNITY_RULE_DESC_MAX:
+            return jsonify({'result': 'fail', 'msg': f'Deskripsi aturan maksimal {COMMUNITY_RULE_DESC_MAX} karakter.'}), 400
+        rule['description'] = desc
+    rule['updated_at'] = now_iso
+    rules[idx] = rule
+    db.communities.update_one({'_id': comm_doc['_id']}, {'$set': {'rules': rules, 'updated_at': now_iso}})
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='rule_update',
+        target_type='rule',
+        target_id=rule_id,
+        details={'title': rule.get('title', '')},
+    )
+    return jsonify({'result': 'success', 'msg': 'Aturan berhasil diperbarui.', 'rule': rule, 'rules': rules}), 200
+
+
+@app.route('/api/communities/<identifier>/posts/<post_id>/pin', methods=['POST'])
+@app.route('/api/communities/<identifier>/posts/<post_id>/unpin', methods=['POST', 'DELETE'])
+def pin_community_post_api(identifier, post_id):
+    """Menyematkan (pin) atau melepas pin postingan komunitas (Owner/Moderator)."""
+    is_unpin = request.path.endswith('/unpin') or request.method == 'DELETE'
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    if not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id), 'community_id': cid})
+    if not post_doc or not is_post_published(post_doc):
+        return jsonify({'result': 'fail', 'msg': 'Postingan komunitas tidak ditemukan.'}), 404
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if is_unpin:
+        db.posts.update_one(
+            {'_id': post_doc['_id']},
+            {'$set': {'is_pinned': False, 'pinned_at': None, 'pinned_by': None}}
+        )
+        _log_community_moderation(
+            community_id=cid,
+            actor_username=current_username,
+            action_type='unpin_post',
+            target_type='post',
+            target_id=post_id,
+            target_user=post_doc.get('username'),
+        )
+        return jsonify({'result': 'success', 'msg': 'Pin postingan berhasil dilepas.', 'is_pinned': False, 'post_id': post_id}), 200
+
+    if not post_doc.get('is_pinned'):
+        pinned_count = db.posts.count_documents({'$and': [{'community_id': cid}, PUBLISHED_POST_FILTER, {'is_pinned': True}]})
+        if pinned_count >= MAX_PINNED_COMMUNITY_POSTS:
+            return jsonify({'result': 'fail', 'msg': f'Maksimal {MAX_PINNED_COMMUNITY_POSTS} postingan yang dapat disematkan di komunitas.'}), 400
+
+    db.posts.update_one(
+        {'_id': post_doc['_id']},
+        {'$set': {'is_pinned': True, 'pinned_at': now_iso, 'pinned_by': current_username}}
+    )
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='pin_post',
+        target_type='post',
+        target_id=post_id,
+        target_user=post_doc.get('username'),
+    )
+    return jsonify({'result': 'success', 'msg': 'Postingan berhasil disematkan.', 'is_pinned': True, 'post_id': post_id}), 200
+
+
+@app.route('/api/communities/<identifier>/posts/<post_id>/delete', methods=['POST', 'DELETE'])
+def moderate_delete_community_post_api(identifier, post_id):
+    """Menghapus postingan komunitas oleh Owner atau Moderator beserta pencatatan alasan."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    if not ObjectId.is_valid(post_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid post ID format'}), 400
+    post_doc = db.posts.find_one({'_id': ObjectId(post_id), 'community_id': cid})
+    if not post_doc:
+        return jsonify({'result': 'fail', 'msg': 'Postingan komunitas tidak ditemukan.'}), 404
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    reason = ((json_body.get('reason') if json_body else request.form.get('reason', '')) or '').strip()[:300]
+    target_author = post_doc.get('username')
+
+    _delete_post_with_cascade(post_doc)
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='delete_post',
+        target_type='post',
+        target_id=post_id,
+        target_user=target_author,
+        reason=reason,
+        details={'excerpt': (post_doc.get('comment') or '')[:140]},
+    )
+    if target_author and target_author != current_username:
+        msg_reason = f" Alasan: {reason}" if reason else ""
+        create_notification(
+            recipient=target_author,
+            actor=current_username,
+            notif_type='community_moderation',
+            message=f"menghapus postingan Anda di komunitas {comm_doc.get('name', '')}.{msg_reason}",
+        )
+    return jsonify({'result': 'success', 'msg': 'Postingan komunitas berhasil dihapus oleh moderator.', 'post_id': post_id}), 200
+
+
+@app.route('/api/communities/<identifier>/comments/<comment_id>/delete', methods=['POST', 'DELETE'])
+def moderate_delete_community_comment_api(identifier, comment_id):
+    """Menghapus komentar pada postingan komunitas oleh Owner atau Moderator."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    if not ObjectId.is_valid(comment_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid comment ID format'}), 400
+    comment_doc = db.comments.find_one({'_id': ObjectId(comment_id)})
+    if not comment_doc:
+        return jsonify({'result': 'fail', 'msg': 'Komentar tidak ditemukan.'}), 404
+
+    parent_pid = str(comment_doc.get('post_id') or '')
+    if not ObjectId.is_valid(parent_pid):
+        return jsonify({'result': 'fail', 'msg': 'Postingan induk komentar tidak valid.'}), 404
+    parent_post = db.posts.find_one({'_id': ObjectId(parent_pid), 'community_id': cid})
+    if not parent_post:
+        return jsonify({'result': 'fail', 'msg': 'Komentar ini tidak berada dalam komunitas ini.'}), 404
+
+    if comment_doc.get('is_deleted', False):
+        return jsonify({'result': 'fail', 'msg': 'Komentar sudah dihapus sebelumnya.'}), 400
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    reason = ((json_body.get('reason') if json_body else request.form.get('reason', '')) or '').strip()[:300]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    target_author = comment_doc.get('username')
+
+    db.comments.update_one(
+        {'_id': comment_doc['_id']},
+        {
+            '$set': {
+                'is_deleted': True,
+                'deleted_by_moderator': True,
+                'deleted_by': current_username,
+                'moderation_reason': reason,
+                'content': '[Komentar ini dihapus oleh moderator komunitas]',
+                'updated_at': now_iso,
+            }
+        }
+    )
+    if hasattr(db, 'comment_reactions'):
+        db.comment_reactions.delete_many({'comment_id': comment_id})
+    cleanup_notifications_for_comment(comment_id)
+
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='delete_comment',
+        target_type='comment',
+        target_id=comment_id,
+        target_user=target_author,
+        reason=reason,
+        details={'post_id': parent_pid, 'excerpt': (comment_doc.get('content') or '')[:140]},
+    )
+    if target_author and target_author != current_username:
+        msg_reason = f" Alasan: {reason}" if reason else ""
+        create_notification(
+            recipient=target_author,
+            actor=current_username,
+            notif_type='community_moderation',
+            post_id=parent_pid,
+            message=f"menghapus komentar Anda di komunitas {comm_doc.get('name', '')}.{msg_reason}",
+        )
+    return jsonify({'result': 'success', 'msg': 'Komentar berhasil dihapus oleh moderator.', 'comment_id': comment_id}), 200
+
+
+@app.route('/api/communities/<identifier>/bans', methods=['GET'])
+def list_community_bans_api(identifier):
+    """Menampilkan daftar pengguna yang diblokir (banned) dari komunitas (Owner/Moderator)."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    if not hasattr(db, 'community_bans'):
+        return jsonify({'result': 'success', 'bans': []}), 200
+
+    ban_docs = list(db.community_bans.find({'community_id': cid}).sort([('banned_at', -1)]))
+    usernames = [b.get('user_id') for b in ban_docs if b.get('user_id')]
+    users_map = {}
+    if usernames:
+        for u in db.users.find({'username': {'$in': usernames}}, {'password': 0}):
+            users_map[u['username']] = u
+
+    bans = []
+    for b in ban_docs:
+        uname = b.get('user_id')
+        u = users_map.get(uname, {})
+        bans.append({
+            '_id': str(b.get('_id', '')),
+            'user_id': uname,
+            'profile_name': u.get('profile_name', uname),
+            'profile_pic_real': u.get('profile_pic_real', 'profile_pics/profile_placeholder.png'),
+            'banned_by': b.get('banned_by', ''),
+            'reason': b.get('reason', ''),
+            'banned_at': b.get('banned_at', ''),
+        })
+    return jsonify({'result': 'success', 'bans': bans}), 200
+
+
+@app.route('/api/communities/<identifier>/members/<target_username>/ban', methods=['POST'])
+def ban_community_member_api(identifier, target_username):
+    """Memblokir (ban) pengguna dari komunitas dan mencegahnya bergabung kembali (Owner/Moderator)."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    target_username = (target_username or '').strip().lstrip('@')
+    if not target_username or target_username == current_username:
+        return jsonify({'result': 'fail', 'msg': 'Target pengguna tidak valid untuk di-ban.'}), 400
+
+    target_user = db.users.find_one({'username': target_username})
+    if not target_user:
+        return jsonify({'result': 'fail', 'msg': 'Pengguna tidak ditemukan.'}), 404
+
+    if comm_doc.get('creator_id') == target_username:
+        return jsonify({'result': 'fail', 'msg': 'Pemilik komunitas tidak dapat di-ban.'}), 400
+
+    actor_is_owner = _is_community_owner(comm_doc, current_username)
+    target_m = _get_community_membership(cid, target_username)
+    if target_m:
+        if target_m.get('role') in ('creator', 'owner'):
+            return jsonify({'result': 'fail', 'msg': 'Pemilik komunitas tidak dapat di-ban.'}), 400
+        if not actor_is_owner and target_m.get('role') == 'moderator':
+            return jsonify({'result': 'fail', 'msg': 'Hanya pemilik komunitas yang dapat mem-ban moderator.'}), 403
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    reason = ((json_body.get('reason') if json_body else request.form.get('reason', '')) or '').strip()[:300]
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    db.community_members.delete_many({'community_id': cid, 'user_id': target_username})
+    db.community_requests.delete_many({'community_id': cid, 'user_id': target_username})
+    if hasattr(db, 'community_bans'):
+        db.community_bans.update_one(
+            {'community_id': cid, 'user_id': target_username},
+            {'$set': {'banned_by': current_username, 'reason': reason, 'banned_at': now_iso}},
+            upsert=True,
+        )
+    _sync_community_member_count(cid)
+
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='ban_member',
+        target_type='user',
+        target_id=target_username,
+        target_user=target_username,
+        reason=reason,
+    )
+    msg_reason = f" Alasan: {reason}" if reason else ""
+    create_notification(
+        recipient=target_username,
+        actor=current_username,
+        notif_type='community_moderation',
+        message=f"memblokir (ban) Anda dari komunitas {comm_doc.get('name', '')}.{msg_reason}",
+    )
+    return jsonify({
+        'result': 'success',
+        'msg': f'@{target_username} telah di-ban dari komunitas.',
+        'community': _recalc_or_get_community_response(comm_doc, current_username),
+    }), 200
+
+
+@app.route('/api/communities/<identifier>/members/<target_username>/unban', methods=['POST', 'DELETE'])
+def unban_community_member_api(identifier, target_username):
+    """Mencabut status ban pengguna pada komunitas (Owner/Moderator)."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    target_username = (target_username or '').strip().lstrip('@')
+    if not hasattr(db, 'community_bans'):
+        return jsonify({'result': 'fail', 'msg': 'Data ban tidak ditemukan.'}), 404
+
+    del_res = db.community_bans.delete_one({'community_id': cid, 'user_id': target_username})
+    if del_res.deleted_count == 0:
+        return jsonify({'result': 'fail', 'msg': f'@{target_username} tidak sedang berada dalam daftar ban.'}), 404
+
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='unban_member',
+        target_type='user',
+        target_id=target_username,
+        target_user=target_username,
+    )
+    return jsonify({'result': 'success', 'msg': f'Ban terhadap @{target_username} telah dicabut.'}), 200
+
+
+@app.route('/api/communities/<identifier>/moderation/reports', methods=['GET'])
+def list_community_moderation_reports_api(identifier):
+    """Antrean laporan khusus owner dan moderator komunitas (terintegrasi dengan db.reports)."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    if not hasattr(db, 'reports'):
+        return jsonify({'result': 'success', 'reports': [], 'counts': {}}), 200
+
+    status_param = (request.args.get('status') or 'all').strip().lower()
+    query = {'community_id': cid}
+    if status_param and status_param != 'all':
+        canonical = COMMUNITY_REPORT_STATUS_TO_CANONICAL.get(status_param)
+        if not canonical:
+            return jsonify({'result': 'fail', 'msg': 'Filter status laporan tidak valid.'}), 400
+        query['status'] = canonical
+
+    docs = list(db.reports.find(query).sort([('created_at', -1)]).limit(100))
+    reports = []
+    for r in docs:
+        canon_status = r.get('status', 'pending')
+        disp_status = r.get('community_status') or COMMUNITY_REPORT_CANONICAL_TO_DISPLAY.get(canon_status, canon_status)
+        reports.append({
+            '_id': str(r['_id']),
+            'community_id': cid,
+            'reporter_id': r.get('reporter_id'),
+            'target_type': r.get('target_type'),
+            'target_id': r.get('target_id'),
+            'target_author': r.get('target_author'),
+            'target_snapshot': r.get('target_snapshot') or {},
+            'reason': r.get('reason'),
+            'reason_label': r.get('reason_label'),
+            'description': r.get('description', ''),
+            'status': canon_status,
+            'community_status': disp_status,
+            'moderation_notes': r.get('moderation_notes') or [],
+            'resolved_by': r.get('resolved_by'),
+            'resolved_at': r.get('resolved_at'),
+            'created_at': r.get('created_at', ''),
+            'updated_at': r.get('updated_at', ''),
+        })
+
+    counts = {
+        'all': db.reports.count_documents({'community_id': cid}),
+        'pending': db.reports.count_documents({'community_id': cid, 'status': 'pending'}),
+        'reviewed': db.reports.count_documents({'community_id': cid, 'status': 'under_review'}),
+        'resolved': db.reports.count_documents({'community_id': cid, 'status': 'resolved'}),
+        'dismissed': db.reports.count_documents({'community_id': cid, 'status': 'rejected'}),
+    }
+    return jsonify({'result': 'success', 'reports': reports, 'counts': counts}), 200
+
+
+@app.route('/api/communities/<identifier>/moderation/reports/<report_id>', methods=['POST'])
+def update_community_moderation_report_api(identifier, report_id):
+    """Meninjau, menambah catatan, dan menyelesaikan laporan konten komunitas (Owner/Moderator)."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    if not ObjectId.is_valid(report_id):
+        return jsonify({'result': 'fail', 'msg': 'Invalid report ID format'}), 400
+
+    report_doc = db.reports.find_one({'_id': ObjectId(report_id), 'community_id': cid})
+    if not report_doc:
+        return jsonify({'result': 'fail', 'msg': 'Laporan komunitas tidak ditemukan.'}), 404
+
+    json_body = request.get_json(silent=True) if request.is_json else None
+    src = json_body if json_body is not None else request.form
+
+    raw_status = (src.get('status') or '').strip().lower()
+    note_text = (src.get('note') or '').strip()[:500]
+    action_taken = (src.get('action') or 'none').strip().lower()
+
+    if not raw_status and not note_text and action_taken in ('', 'none'):
+        return jsonify({'result': 'fail', 'msg': 'Minimal satu pembaruan status, catatan, atau tindakan wajib diisi.'}), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updates = {'updated_at': now_iso}
+
+    if raw_status:
+        canonical = COMMUNITY_REPORT_STATUS_TO_CANONICAL.get(raw_status)
+        if not canonical:
+            return jsonify({'result': 'fail', 'msg': 'Status laporan tidak valid. Gunakan pending, reviewed, resolved, atau dismissed.'}), 400
+        updates['status'] = canonical
+        updates['community_status'] = COMMUNITY_REPORT_CANONICAL_TO_DISPLAY.get(canonical, canonical)
+        if canonical in ('resolved', 'rejected'):
+            updates['resolved_by'] = current_username
+            updates['resolved_at'] = now_iso
+        else:
+            updates['resolved_by'] = None
+            updates['resolved_at'] = None
+
+    # Eksekusi tindakan opsional langsung dari antrean moderasi
+    target_type = report_doc.get('target_type')
+    target_id = report_doc.get('target_id')
+    target_author = report_doc.get('target_author')
+    reason_for_action = note_text or report_doc.get('reason_label') or ''
+
+    if action_taken == 'delete_post' and target_type == 'post' and ObjectId.is_valid(str(target_id)):
+        pdoc = db.posts.find_one({'_id': ObjectId(target_id), 'community_id': cid})
+        if pdoc:
+            _delete_post_with_cascade(pdoc)
+            _log_community_moderation(
+                community_id=cid,
+                actor_username=current_username,
+                action_type='delete_post',
+                target_type='post',
+                target_id=target_id,
+                target_user=target_author,
+                reason=reason_for_action,
+                details={'from_report_id': report_id},
+            )
+    elif action_taken == 'delete_comment' and target_type in ('comment', 'reply') and ObjectId.is_valid(str(target_id)):
+        cdoc = db.comments.find_one({'_id': ObjectId(target_id)})
+        if cdoc and not cdoc.get('is_deleted', False):
+            db.comments.update_one(
+                {'_id': cdoc['_id']},
+                {'$set': {
+                    'is_deleted': True,
+                    'deleted_by_moderator': True,
+                    'deleted_by': current_username,
+                    'moderation_reason': reason_for_action,
+                    'content': '[Komentar ini dihapus oleh moderator komunitas]',
+                    'updated_at': datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                }}
+            )
+            if hasattr(db, 'comment_reactions'):
+                db.comment_reactions.delete_many({'comment_id': str(cdoc['_id'])})
+            cleanup_notifications_for_comment(str(cdoc['_id']))
+            _log_community_moderation(
+                community_id=cid,
+                actor_username=current_username,
+                action_type='delete_comment',
+                target_type='comment',
+                target_id=target_id,
+                target_user=target_author,
+                reason=reason_for_action,
+                details={'from_report_id': report_id},
+            )
+    elif action_taken == 'ban_user' and target_author:
+        if comm_doc.get('creator_id') != target_author:
+            db.community_members.delete_many({'community_id': cid, 'user_id': target_author})
+            db.community_requests.delete_many({'community_id': cid, 'user_id': target_author})
+            if hasattr(db, 'community_bans'):
+                db.community_bans.update_one(
+                    {'community_id': cid, 'user_id': target_author},
+                    {'$set': {'banned_by': current_username, 'reason': reason_for_action, 'banned_at': now_iso}},
+                    upsert=True,
+                )
+            _sync_community_member_count(cid)
+            _log_community_moderation(
+                community_id=cid,
+                actor_username=current_username,
+                action_type='ban_member',
+                target_type='user',
+                target_id=target_author,
+                target_user=target_author,
+                reason=reason_for_action,
+                details={'from_report_id': report_id},
+            )
+    elif action_taken == 'kick_user' and target_author:
+        if comm_doc.get('creator_id') != target_author:
+            del_m = db.community_members.delete_one({'community_id': cid, 'user_id': target_author})
+            if del_m.deleted_count > 0:
+                _sync_community_member_count(cid)
+                _log_community_moderation(
+                    community_id=cid,
+                    actor_username=current_username,
+                    action_type='kick_member',
+                    target_type='user',
+                    target_id=target_author,
+                    target_user=target_author,
+                    reason=reason_for_action,
+                    details={'from_report_id': report_id},
+                )
+
+    update_ops = {'$set': updates}
+    if note_text:
+        actor_role = 'owner' if _is_community_owner(comm_doc, current_username) else 'moderator'
+        update_ops['$push'] = {
+            'moderation_notes': {
+                'author': current_username,
+                'role': actor_role,
+                'note': note_text,
+                'action': action_taken if action_taken != 'none' else None,
+                'created_at': now_iso,
+            }
+        }
+
+    db.reports.update_one({'_id': report_doc['_id']}, update_ops)
+    _log_community_moderation(
+        community_id=cid,
+        actor_username=current_username,
+        action_type='report_update',
+        target_type='report',
+        target_id=report_id,
+        target_user=target_author,
+        reason=note_text,
+        details={'status': updates.get('community_status') or report_doc.get('community_status'), 'action': action_taken},
+    )
+
+    updated = db.reports.find_one({'_id': report_doc['_id']}) or report_doc
+    return jsonify({
+        'result': 'success',
+        'msg': 'Laporan komunitas berhasil diperbarui.',
+        'report': {
+            '_id': str(updated['_id']),
+            'status': updated.get('status', 'pending'),
+            'community_status': updated.get('community_status') or COMMUNITY_REPORT_CANONICAL_TO_DISPLAY.get(updated.get('status', 'pending'), 'pending'),
+            'moderation_notes': updated.get('moderation_notes') or [],
+            'resolved_by': updated.get('resolved_by'),
+            'resolved_at': updated.get('resolved_at'),
+        },
+    }), 200
+
+
+@app.route('/api/communities/<identifier>/moderation/logs', methods=['GET'])
+def list_community_moderation_logs_api(identifier):
+    """Riwayat tindakan dan alasan moderasi komunitas (khusus Owner/Moderator)."""
+    current_username, comm_doc, cid, err_resp = _require_community_moderator_ctx(identifier, owner_only=False)
+    if err_resp:
+        return err_resp
+
+    if not hasattr(db, 'community_moderation_logs'):
+        return jsonify({'result': 'success', 'logs': []}), 200
+
+    action_filter = (request.args.get('action_type') or '').strip()
+    try:
+        limit = max(1, min(int(request.args.get('limit', '50')), 100))
+    except ValueError:
+        limit = 50
+
+    q = {'community_id': cid}
+    if action_filter and action_filter != 'all':
+        q['action_type'] = action_filter
+
+    raw_logs = list(db.community_moderation_logs.find(q).sort([('created_at', -1)]).limit(limit))
+    actors = list({l.get('actor_username') for l in raw_logs if l.get('actor_username')})
+    users_map = {}
+    if actors:
+        for u in db.users.find({'username': {'$in': actors}}, {'profile_name': 1, 'username': 1}):
+            users_map[u['username']] = u.get('profile_name', u['username'])
+
+    logs = []
+    for l in raw_logs:
+        actor = l.get('actor_username', '')
+        logs.append({
+            '_id': str(l.get('_id', '')),
+            'community_id': cid,
+            'actor_username': actor,
+            'actor_profile_name': users_map.get(actor, actor),
+            'action_type': l.get('action_type', ''),
+            'target_type': l.get('target_type'),
+            'target_id': l.get('target_id'),
+            'target_user': l.get('target_user'),
+            'reason': l.get('reason', ''),
+            'details': l.get('details') or {},
+            'created_at': l.get('created_at', ''),
+        })
+    return jsonify({'result': 'success', 'logs': logs}), 200
 
 
 # ==========================================

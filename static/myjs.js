@@ -477,20 +477,37 @@ function render_post_card(post, isStitch) {
     const can_open_history = Boolean(is_mine && post_type !== 'repost');
     let edited_badge = build_edited_badge_html(post['_id'], is_edited, edited_at, true, can_open_history);
 
+    let mod_post_actions = '';
+    if (post['can_moderate_community'] && post['community_id']) {
+      const safeCommId = escapeHtml(post['community_id']);
+      const isPinned = Boolean(post['is_pinned']);
+      mod_post_actions = `
+        <button type="button" onclick="toggle_community_pin_post('${safeCommId}', '${post['_id']}', ${isPinned})" class="p-1 rounded-full hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer ${isPinned ? 'text-primary font-bold' : 'text-on-surface-variant hover:text-primary'}" title="${isPinned ? 'Lepas Pin Post' : 'Sematkan Post'}">
+          <span class="material-symbols-outlined text-[18px]">push_pin</span>
+        </button>
+        ${!is_mine ? `
+        <button type="button" onclick="confirm_mod_delete_post('${safeCommId}', '${post['_id']}')" class="p-1 rounded-full hover:bg-error-container hover:text-error transition-colors text-on-surface-variant border-0 bg-transparent cursor-pointer" title="Hapus Post (Moderator)">
+          <span class="material-symbols-outlined text-[18px]">shield_lock</span>
+        </button>` : ''}
+      `;
+    }
+
     let owner_actions = '';
     if (post_type === 'repost') {
-      if (is_mine) {
+      if (is_mine || mod_post_actions) {
         owner_actions = `
         <div class="flex items-center gap-space-xs text-on-surface-variant">
-          <button type="button" onclick="delete_post('${post['_id']}')" class="p-1 rounded-full hover:bg-error-container hover:text-error transition-colors text-on-surface-variant border-0 bg-transparent cursor-pointer" title="Hapus Repost">
+          ${mod_post_actions}
+          ${is_mine ? `<button type="button" onclick="delete_post('${post['_id']}')" class="p-1 rounded-full hover:bg-error-container hover:text-error transition-colors text-on-surface-variant border-0 bg-transparent cursor-pointer" title="Hapus Repost">
             <span class="material-symbols-outlined text-[18px]">delete</span>
-          </button>
+          </button>` : ''}
         </div>`;
       }
     } else {
       if (is_mine) {
         owner_actions = `
         <div class="flex items-center gap-space-xs text-on-surface-variant">
+          ${mod_post_actions}
           <a href="/analytics/posts/${encodeURIComponent(post['_id'])}" class="p-1 rounded-full hover:bg-surface-container-high transition-colors text-on-surface-variant hover:text-primary no-underline flex items-center" title="Post Analytics">
             <span class="material-symbols-outlined text-[18px]">bar_chart</span>
           </a>
@@ -508,6 +525,7 @@ function render_post_card(post, isStitch) {
         const curFb = post['feed_feedback'] || '';
         owner_actions = `
         <div class="flex items-center gap-0.5 text-on-surface-variant">
+          ${mod_post_actions}
           <button type="button" onclick="toggle_feed_feedback('${target_post_id}', 'more_like_this')" id="fb-more-${target_post_id}"
                   class="p-1 rounded-full hover:bg-surface-container-high transition-colors border-0 bg-transparent cursor-pointer ${curFb === 'more_like_this' ? 'text-primary font-bold' : 'text-on-surface-variant hover:text-primary'}" title="Lihat lebih banyak seperti ini" aria-label="more like this">
             <span class="material-symbols-outlined text-[17px]">thumb_up</span>
@@ -527,12 +545,17 @@ function render_post_card(post, isStitch) {
       }
     }
 
+    const pinned_banner_stitch = post['is_pinned']
+      ? `<div class="flex items-center gap-1.5 text-primary font-label-sm text-label-sm mb-2 pb-1 border-b border-surface-container-high/40"><span class="material-symbols-outlined text-[15px]">push_pin</span><span>Disematkan oleh Moderator</span></div>`
+      : '';
+
     const rec_banner_stitch = post['recommendation_reason']
       ? `<div class="flex items-center gap-1.5 text-primary/90 font-caption text-caption mb-2 pb-1 border-b border-surface-container-high/40"><span class="material-symbols-outlined text-[14px]">auto_awesome</span><span>${escapeHtml(post['recommendation_reason'])}</span></div>`
       : '';
 
     return `
-    <article class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm transition-all hover:shadow-md mb-space-md" id="${post['_id']}" data-post-analytics-id="${escapeHtml(target_post_id)}">
+    <article class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm transition-all hover:shadow-md mb-space-md" id="${post['_id']}" data-post-analytics-id="${escapeHtml(target_post_id)}" data-community-id="${escapeHtml(post['community_id'] || '')}">
+      ${pinned_banner_stitch}
       ${rec_banner_stitch}
       ${repost_banner_stitch}
       <!-- Post Header -->
@@ -660,6 +683,7 @@ function render_post_card(post, isStitch) {
               </button>
             </div>
           </div>
+          ${post['community_id'] ? `<div class="mt-1.5 flex items-center justify-between"><button type="button" onclick="toggle_comment_rules_helper('${escapeHtml(post['community_id'])}', '${target_post_id}')" class="text-[11px] font-semibold text-primary bg-transparent border-0 p-0 cursor-pointer hover:underline inline-flex items-center gap-1"><span class="material-symbols-outlined text-[13px]">policy</span><span>Lihat Aturan Komunitas</span></button></div><div id="comment-rules-preview-${target_post_id}" class="hidden mt-1.5 p-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/40 text-xs text-on-surface-variant"></div>` : ''}
         </div>
 
         <!-- Container List Komentar (Tree) -->
@@ -1443,12 +1467,18 @@ function render_comment_nodes(nodes, post_id, depth) {
 
     let content_html = '';
     if (is_deleted) {
-      content_html = `<span class="comment-deleted-text has-text-grey-light is-italic is-size-7">[Komentar ini telah dihapus oleh pengguna]</span>`;
+      if (node.deleted_by_moderator) {
+        const modReasonNote = node.moderation_reason ? ` (Alasan: ${escapeHtml(node.moderation_reason)})` : '';
+        content_html = `<span class="comment-deleted-text has-text-grey-light is-italic is-size-7">[Komentar ini dihapus oleh moderator komunitas${modReasonNote}]</span>`;
+      } else {
+        content_html = `<span class="comment-deleted-text has-text-grey-light is-italic is-size-7">[Komentar ini telah dihapus oleh pengguna]</span>`;
+      }
     } else {
       content_html = `<span class="comment-content-text">${escapeHtml(node.content)}</span>`;
     }
 
     let isStitch = $('body').hasClass('bg-background');
+    let canModComment = Boolean(node.can_moderate);
 
     let actions_html = '';
     if (!is_deleted) {
@@ -1465,6 +1495,13 @@ function render_comment_nodes(nodes, post_id, depth) {
           </a>
         `;
       } else {
+        if (canModComment) {
+          actions_html += `
+            <a class="level-item has-text-danger btn-action-mod-delete is-size-7" onclick="confirm_mod_delete_comment('${post_id}', '${node._id}')">
+              <span class="icon is-small"><i class="fa fa-shield"></i></span>&nbsp;<span>Hapus (Mod)</span>
+            </a>
+          `;
+        }
         actions_html += `
           <a class="level-item has-text-grey btn-action-report is-size-7" onclick="open_report_modal('comment', '${node._id}', '${escapeHtml(node.username)}')">
             <span class="icon is-small"><i class="fa fa-flag"></i></span>&nbsp;<span>Report</span>
@@ -1494,6 +1531,13 @@ function render_comment_nodes(nodes, post_id, depth) {
             </button>
           `;
         } else {
+          if (canModComment) {
+            stitch_actions += `
+              <button class="text-error hover:underline transition-colors font-medium cursor-pointer border-0 bg-transparent p-0 flex items-center gap-1 btn-action-mod-delete text-[12px] ml-3" onclick="confirm_mod_delete_comment('${post_id}', '${node._id}')">
+                <i class="fa fa-shield text-[10px]"></i><span>Hapus (Mod)</span>
+              </button>
+            `;
+          }
           stitch_actions += `
             <button class="hover:text-primary transition-colors font-medium cursor-pointer border-0 bg-transparent p-0 text-on-surface-variant flex items-center gap-1 btn-action-report text-[12px] ml-3" onclick="open_report_modal('comment', '${node._id}', '${escapeHtml(node.username)}')">
               <i class="fa fa-flag text-[10px]"></i><span>Report</span>
@@ -4727,6 +4771,7 @@ function init_community_detail_page() {
   } catch (e) {
     return;
   }
+  window.activeModSubtab = 'reports';
   render_community_actions();
   update_community_detail_access_ui();
   load_community_posts();
@@ -4736,17 +4781,20 @@ function render_community_actions() {
   const c = window.activeCommunity;
   if (!c) return;
   const $box = $('#comm-action-controls');
-  const slug = encodeURIComponent(c.slug);
   let html = '';
 
-  if (c.is_member) {
-    if (c.my_role === 'creator') {
-      html += `<span class="px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-caption text-caption font-semibold">Creator</span>`;
-      html += `<button type="button" onclick="$('#edit-community-modal').removeClass('hidden')" class="px-4 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Edit</button>`;
+  if (c.is_banned) {
+    html += `<span class="px-3 py-1 rounded-full bg-error-container text-on-error-container font-caption text-caption font-semibold">Banned</span>`;
+  } else if (c.is_member) {
+    if (c.is_owner || c.my_role === 'creator' || c.my_role === 'owner') {
+      html += `<span class="px-3 py-1 rounded-full bg-primary-container text-on-primary font-caption text-caption font-semibold">Owner</span>`;
+      html += `<button type="button" onclick="$('#edit-community-modal').removeClass('hidden')" class="px-4 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer inline-flex items-center gap-1"><span class="material-symbols-outlined text-[15px]">settings</span><span>Community Settings</span></button>`;
+      html += `<button type="button" onclick="switch_community_detail_tab('moderation')" class="px-3.5 py-1.5 rounded-full bg-secondary-container hover:bg-secondary-container/80 text-on-secondary-container font-label-sm text-label-sm border-0 cursor-pointer inline-flex items-center gap-1"><span class="material-symbols-outlined text-[15px]">shield</span><span>Moderator Tools</span></button>`;
       html += `<button type="button" onclick="delete_community()" class="px-3.5 py-1.5 rounded-full bg-error-container hover:bg-error hover:text-on-error text-on-error-container font-label-sm text-label-sm border-0 cursor-pointer">Hapus</button>`;
     } else {
       if (c.my_role === 'moderator') {
-        html += `<button type="button" onclick="$('#edit-community-modal').removeClass('hidden')" class="px-4 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm border-0 cursor-pointer">Edit</button>`;
+        html += `<span class="px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-caption text-caption font-semibold">Moderator</span>`;
+        html += `<button type="button" onclick="switch_community_detail_tab('moderation')" class="px-3.5 py-1.5 rounded-full bg-secondary-container hover:bg-secondary-container/80 text-on-secondary-container font-label-sm text-label-sm border-0 cursor-pointer inline-flex items-center gap-1"><span class="material-symbols-outlined text-[15px]">shield</span><span>Moderator Tools</span></button>`;
       }
       html += `<button type="button" onclick="leave_active_community()" class="px-4 py-1.5 rounded-full bg-surface-container hover:bg-error-container hover:text-error text-on-surface font-label-sm text-label-sm border border-outline-variant/50 cursor-pointer">Keluar</button>`;
     }
@@ -4769,16 +4817,35 @@ function render_community_actions() {
 function update_community_detail_access_ui() {
   const c = window.activeCommunity;
   if (!c) return;
-  if (c.is_member) {
+  if (c.is_banned) {
+    $('#comm-banned-banner').removeClass('hidden');
+  } else {
+    $('#comm-banned-banner').addClass('hidden');
+  }
+  if (c.is_member && !c.is_banned) {
     $('#community-post-composer').removeClass('hidden');
   } else {
     $('#community-post-composer').addClass('hidden');
   }
   if (c.can_manage) {
     $('#cdtab-requests').removeClass('hidden');
+    $('#cdtab-moderation').removeClass('hidden');
+    const pendingCnt = Number(c.pending_reports_count || 0);
+    if (pendingCnt > 0) {
+      $('#cdtab-mod-badge').text(pendingCnt).removeClass('hidden');
+    } else {
+      $('#cdtab-mod-badge').addClass('hidden');
+    }
   } else {
     $('#cdtab-requests').addClass('hidden');
+    $('#cdtab-moderation').addClass('hidden');
   }
+  if (c.is_owner || c.my_role === 'creator' || c.my_role === 'owner') {
+    $('#comm-add-rule-btn').removeClass('hidden');
+  } else {
+    $('#comm-add-rule-btn').addClass('hidden');
+  }
+  render_community_rules_views();
 }
 
 function _apply_updated_active_community(comm) {
@@ -4840,12 +4907,14 @@ function decline_active_invite() {
 function switch_community_detail_tab(tab) {
   $('.comm-dtab').removeClass('text-primary font-bold border-primary-container').addClass('text-on-surface-variant border-transparent');
   $(`#cdtab-${tab}`).removeClass('text-on-surface-variant border-transparent').addClass('text-primary font-bold border-primary-container');
-  $('#comm-panel-posts, #comm-panel-members, #comm-panel-requests').addClass('hidden');
+  $('#comm-panel-posts, #comm-panel-members, #comm-panel-rules, #comm-panel-requests, #comm-panel-moderation').addClass('hidden');
   $(`#comm-panel-${tab}`).removeClass('hidden');
 
   if (tab === 'posts') load_community_posts();
   else if (tab === 'members') load_community_members();
+  else if (tab === 'rules') render_community_rules_views();
   else if (tab === 'requests') load_community_requests();
+  else if (tab === 'moderation') switch_community_mod_subtab(window.activeModSubtab || 'reports');
 }
 
 function load_community_posts() {
@@ -4902,17 +4971,25 @@ function load_community_members() {
       let html = '';
       members.forEach(m => {
         const avatar = sanitizeAvatarUrl(m.profile_pic_real);
-        const roleBadge = m.role === 'creator'
-          ? '<span class="px-2 py-0.5 rounded-full bg-primary-container text-on-primary text-[10px] font-semibold">Creator</span>'
-          : (m.role === 'moderator' ? '<span class="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container text-[10px] font-semibold">Moderator</span>' : '');
+        const isRowOwner = (m.role === 'creator' || m.role === 'owner' || m.username === c.creator_id);
+        const isRowMod = (m.role === 'moderator');
+        const roleBadge = isRowOwner
+          ? '<span class="px-2 py-0.5 rounded-full bg-primary-container text-on-primary text-[10px] font-semibold">Owner</span>'
+          : (isRowMod
+            ? '<span class="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container text-[10px] font-semibold">Moderator</span>'
+            : '<span class="px-2 py-0.5 rounded-full bg-surface-container text-on-surface-variant text-[10px] font-medium">Member</span>');
         let manageBtns = '';
-        if (c.can_manage && m.role !== 'creator') {
-          if (c.my_role === 'creator') {
-            const nextRole = m.role === 'moderator' ? 'member' : 'moderator';
-            const roleLabel = m.role === 'moderator' ? 'Jadikan Member' : 'Jadikan Moderator';
-            manageBtns += `<button type="button" onclick="update_community_member_role('${escapeHtml(m.username)}', '${nextRole}')" class="px-2.5 py-1 rounded-full bg-surface-container text-on-surface text-caption border-0 cursor-pointer">${roleLabel}</button>`;
+        const viewerIsOwner = Boolean(c.is_owner || c.my_role === 'creator' || c.my_role === 'owner');
+        if (c.can_manage && !isRowOwner) {
+          if (viewerIsOwner) {
+            const nextRole = isRowMod ? 'member' : 'moderator';
+            const roleLabel = isRowMod ? 'Jadikan Member' : 'Jadikan Moderator';
+            manageBtns += `<button type="button" onclick="update_community_member_role('${escapeHtml(m.username)}', '${nextRole}')" class="px-2.5 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface text-caption border-0 cursor-pointer">${roleLabel}</button>`;
           }
-          manageBtns += `<button type="button" onclick="remove_community_member('${escapeHtml(m.username)}')" class="px-2.5 py-1 rounded-full bg-error-container text-on-error-container text-caption border-0 cursor-pointer">Keluarkan</button>`;
+          if (viewerIsOwner || !isRowMod) {
+            manageBtns += `<button type="button" onclick="remove_community_member('${escapeHtml(m.username)}')" class="px-2.5 py-1 rounded-full bg-surface-container hover:bg-error-container hover:text-error text-on-surface text-caption border-0 cursor-pointer">Keluarkan</button>`;
+            manageBtns += `<button type="button" onclick="confirm_ban_community_member('${escapeHtml(m.username)}')" class="px-2.5 py-1 rounded-full bg-error-container hover:bg-error hover:text-on-error text-on-error-container text-caption border-0 cursor-pointer">Ban</button>`;
+          }
         }
         html += `
           <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex items-center justify-between gap-3">
@@ -5007,22 +5084,515 @@ function reject_community_request(targetUsername) {
   }).fail(function (xhr) { handle_ajax_error(xhr, 'Gagal menolak.'); });
 }
 
+function open_mod_confirm_modal(opts) {
+  if (!$('#comm-mod-confirm-modal').length) {
+    if (confirm(opts.message || 'Konfirmasi tindakan moderasi?')) {
+      const reason = opts.askReason ? (prompt('Alasan tindakan (opsional):') || '') : '';
+      if (typeof opts.onConfirm === 'function') opts.onConfirm(reason);
+    }
+    return;
+  }
+  $('#mod-confirm-title').text(opts.title || 'Konfirmasi Tindakan Moderasi');
+  $('#mod-confirm-message').text(opts.message || 'Apakah Anda yakin melanjutkan tindakan ini?');
+  $('#mod-confirm-reason').val('');
+  if (opts.askReason) {
+    $('#mod-confirm-reason-wrap').removeClass('hidden');
+  } else {
+    $('#mod-confirm-reason-wrap').addClass('hidden');
+  }
+  const $btn = $('#mod-confirm-submit-btn');
+  $btn.text(opts.confirmLabel || 'Konfirmasi');
+  $btn.off('click').on('click', function () {
+    const reason = ($('#mod-confirm-reason').val() || '').trim();
+    close_mod_confirm_modal();
+    if (typeof opts.onConfirm === 'function') opts.onConfirm(reason);
+  });
+  $('#comm-mod-confirm-modal').removeClass('hidden');
+}
+
+function close_mod_confirm_modal() {
+  $('#comm-mod-confirm-modal').addClass('hidden');
+}
+
 function remove_community_member(targetUsername) {
-  if (!confirm(`Keluarkan @${targetUsername} dari komunitas?`)) return;
-  $.post(`/api/communities/${encodeURIComponent(window.activeCommunity.slug)}/members/${encodeURIComponent(targetUsername)}/remove`, function (res) {
-    if (res.community) _apply_updated_active_community(res.community);
-    load_community_members();
-  }).fail(function (xhr) { handle_ajax_error(xhr, 'Gagal mengeluarkan anggota.'); });
+  open_mod_confirm_modal({
+    title: 'Keluarkan Anggota',
+    message: `Apakah Anda yakin ingin mengeluarkan @${targetUsername} dari komunitas? Pengguna masih dapat bergabung kembali jika tidak di-ban.`,
+    askReason: true,
+    confirmLabel: 'Keluarkan',
+    onConfirm: function (reason) {
+      $.ajax({
+        type: 'POST',
+        url: `/api/communities/${encodeURIComponent(window.activeCommunity.slug)}/members/${encodeURIComponent(targetUsername)}/remove`,
+        contentType: 'application/json',
+        data: JSON.stringify({ reason: reason }),
+        success: function (res) {
+          if (res.community) _apply_updated_active_community(res.community);
+          load_community_members();
+        },
+        error: function (xhr) { handle_ajax_error(xhr, 'Gagal mengeluarkan anggota.'); }
+      });
+    }
+  });
+}
+
+function confirm_ban_community_member(targetUsername) {
+  open_mod_confirm_modal({
+    title: 'Ban Anggota Komunitas',
+    message: `Blokir (Ban) @${targetUsername} dari komunitas? Pengguna ini akan dikeluarkan dan tidak dapat bergabung kembali atau berinteraksi di komunitas.`,
+    askReason: true,
+    confirmLabel: 'Ban Pengguna',
+    onConfirm: function (reason) {
+      $.ajax({
+        type: 'POST',
+        url: `/api/communities/${encodeURIComponent(window.activeCommunity.slug)}/members/${encodeURIComponent(targetUsername)}/ban`,
+        contentType: 'application/json',
+        data: JSON.stringify({ reason: reason }),
+        success: function (res) {
+          if (res.community) _apply_updated_active_community(res.community);
+          load_community_members();
+          if (window.activeModSubtab === 'bans') load_community_bans();
+        },
+        error: function (xhr) { handle_ajax_error(xhr, 'Gagal mem-ban anggota.'); }
+      });
+    }
+  });
+}
+
+function confirm_unban_community_member(targetUsername) {
+  open_mod_confirm_modal({
+    title: 'Cabut Ban Pengguna',
+    message: `Cabut status ban untuk @${targetUsername}? Mereka tidak otomatis menjadi anggota kembali.`,
+    askReason: false,
+    confirmLabel: 'Cabut Ban',
+    onConfirm: function () {
+      $.post(`/api/communities/${encodeURIComponent(window.activeCommunity.slug)}/members/${encodeURIComponent(targetUsername)}/unban`, function () {
+        load_community_bans();
+      }).fail(function (xhr) { handle_ajax_error(xhr, 'Gagal mencabut ban.'); });
+    }
+  });
 }
 
 function update_community_member_role(targetUsername, role) {
+  const roleLabel = role === 'moderator' ? 'Moderator' : 'Member';
+  open_mod_confirm_modal({
+    title: 'Ubah Peran Anggota',
+    message: `Ubah peran @${targetUsername} menjadi ${roleLabel}?`,
+    askReason: false,
+    confirmLabel: `Jadikan ${roleLabel}`,
+    onConfirm: function () {
+      $.ajax({
+        type: 'POST',
+        url: `/api/communities/${encodeURIComponent(window.activeCommunity.slug)}/members/${encodeURIComponent(targetUsername)}/role`,
+        contentType: 'application/json',
+        data: JSON.stringify({ role: role }),
+        success: function () { load_community_members(); },
+        error: function (xhr) { handle_ajax_error(xhr, 'Gagal mengubah peran.'); }
+      });
+    }
+  });
+}
+
+function toggle_community_pin_post(commId, postId, currentlyPinned) {
+  const action = currentlyPinned ? 'unpin' : 'pin';
+  const idRef = window.activeCommunity ? window.activeCommunity.slug : commId;
+  $.post(`/api/communities/${encodeURIComponent(idRef)}/posts/${encodeURIComponent(postId)}/${action}`, function () {
+    if (window.activeCommunity && typeof load_community_posts === 'function') {
+      load_community_posts();
+    } else {
+      window.location.reload();
+    }
+  }).fail(function (xhr) { handle_ajax_error(xhr, 'Gagal mengubah status pin postingan.'); });
+}
+
+function confirm_mod_delete_post(commId, postId) {
+  const idRef = window.activeCommunity ? window.activeCommunity.slug : commId;
+  open_mod_confirm_modal({
+    title: 'Hapus Postingan (Moderasi)',
+    message: 'Hapus postingan ini dari komunitas? Tindakan ini tidak dapat dibatalkan.',
+    askReason: true,
+    confirmLabel: 'Hapus Post',
+    onConfirm: function (reason) {
+      $.ajax({
+        type: 'POST',
+        url: `/api/communities/${encodeURIComponent(idRef)}/posts/${encodeURIComponent(postId)}/delete`,
+        contentType: 'application/json',
+        data: JSON.stringify({ reason: reason }),
+        success: function () {
+          $(`#${postId}`).fadeOut(200, function () { $(this).remove(); });
+        },
+        error: function (xhr) { handle_ajax_error(xhr, 'Gagal menghapus postingan.'); }
+      });
+    }
+  });
+}
+
+function confirm_mod_delete_comment(postId, commentId) {
+  const $postEl = $(`#${postId}`);
+  const commId = (window.activeCommunity && window.activeCommunity._id) || $postEl.attr('data-community-id') || '';
+  if (!commId) return;
+  open_mod_confirm_modal({
+    title: 'Hapus Komentar (Moderasi)',
+    message: 'Hapus komentar yang melanggar aturan ini? Balasan terkait akan tetap terjaga struktur thread-nya.',
+    askReason: true,
+    confirmLabel: 'Hapus Komentar',
+    onConfirm: function (reason) {
+      $.ajax({
+        type: 'POST',
+        url: `/api/communities/${encodeURIComponent(commId)}/comments/${encodeURIComponent(commentId)}/delete`,
+        contentType: 'application/json',
+        data: JSON.stringify({ reason: reason }),
+        success: function () {
+          if (typeof fetch_comments === 'function') fetch_comments(postId);
+        },
+        error: function (xhr) { handle_ajax_error(xhr, 'Gagal menghapus komentar.'); }
+      });
+    }
+  });
+}
+
+function render_community_rules_views() {
+  const c = window.activeCommunity;
+  if (!c) return;
+  const rules = Array.isArray(c.rules) ? c.rules : [];
+  if (rules.length > 0) {
+    $('#cdtab-rules-count').text(rules.length).removeClass('hidden');
+  } else {
+    $('#cdtab-rules-count').addClass('hidden');
+  }
+
+  const isOwner = Boolean(c.is_owner || c.my_role === 'creator' || c.my_role === 'owner');
+  let tabHtml = '';
+  let sideHtml = '';
+  let compHtml = '';
+
+  if (rules.length === 0) {
+    tabHtml = '<div class="bg-surface-container-lowest rounded-xl p-6 text-center text-on-surface-variant font-body-sm shadow-sm">Belum ada aturan komunitas yang ditetapkan.</div>';
+    sideHtml = '<p class="text-on-surface-variant m-0">Belum ada aturan khusus. Tetap patuhi pedoman umum Sweeter.</p>';
+    compHtml = '<span>Belum ada aturan khusus komunitas.</span>';
+  } else {
+    rules.forEach((r, idx) => {
+      const titleEsc = escapeHtml(r.title || '');
+      const descEsc = escapeHtml(r.description || '');
+      const ridEsc = escapeHtml(r.id || '');
+      let ownerBtns = '';
+      if (isOwner) {
+        ownerBtns = `
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" onclick="open_community_rule_modal('${ridEsc}')" class="px-2.5 py-1 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface text-caption border-0 cursor-pointer">Edit</button>
+            <button type="button" onclick="confirm_delete_community_rule('${ridEsc}')" class="px-2.5 py-1 rounded-full bg-error-container hover:bg-error hover:text-on-error text-on-error-container text-caption border-0 cursor-pointer">Hapus</button>
+          </div>
+        `;
+      }
+      tabHtml += `
+        <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex items-start justify-between gap-3">
+          <div class="min-w-0">
+            <div class="font-label-md text-label-md font-bold text-on-surface">${idx + 1}. ${titleEsc}</div>
+            ${descEsc ? `<p class="font-body-sm text-body-sm text-on-surface-variant m-0 mt-1 whitespace-pre-wrap">${descEsc}</p>` : ''}
+          </div>
+          ${ownerBtns}
+        </div>
+      `;
+      sideHtml += `<div class="leading-snug"><strong class="text-on-surface">${idx + 1}. ${titleEsc}</strong>${descEsc ? `<div class="text-on-surface-variant line-clamp-2">${descEsc}</div>` : ''}</div>`;
+      compHtml += `<div><strong>${idx + 1}. ${titleEsc}</strong>${descEsc ? ` — ${descEsc}` : ''}</div>`;
+    });
+  }
+
+  $('#community-rules-box').html(tabHtml);
+  $('#comm-sidebar-rules-list').html(sideHtml);
+  $('#comm-composer-rules-list').html(compHtml);
+}
+
+function toggle_composer_rules_panel() {
+  $('#comm-composer-rules-panel').toggleClass('hidden');
+}
+
+function toggle_comment_rules_helper(commId, postId) {
+  const $box = $(`#comment-rules-preview-${postId}`);
+  if (!$box.hasClass('hidden')) {
+    $box.addClass('hidden');
+    return;
+  }
+  const renderRulesInto = function (rules) {
+    if (!rules || rules.length === 0) {
+      $box.html('<span>Belum ada aturan khusus di komunitas ini.</span>').removeClass('hidden');
+      return;
+    }
+    let h = '<div class="font-bold text-on-surface mb-1">Aturan Komunitas:</div>';
+    rules.forEach((r, idx) => {
+      h += `<div>${idx + 1}. <strong>${escapeHtml(r.title)}</strong>${r.description ? ` — ${escapeHtml(r.description)}` : ''}</div>`;
+    });
+    $box.html(h).removeClass('hidden');
+  };
+  if (window.activeCommunity && String(window.activeCommunity._id) === String(commId)) {
+    renderRulesInto(window.activeCommunity.rules || []);
+    return;
+  }
+  $.get(`/api/communities/${encodeURIComponent(commId)}/rules`, function (res) {
+    renderRulesInto((res && res.rules) || []);
+  }).fail(function () {
+    $box.html('<span>Tidak dapat memuat aturan komunitas.</span>').removeClass('hidden');
+  });
+}
+
+function open_community_rule_modal(ruleId) {
+  const c = window.activeCommunity;
+  if (!c) return;
+  if (ruleId) {
+    const rule = (c.rules || []).find(r => r.id === ruleId);
+    if (!rule) return;
+    $('#comm-rule-modal-title').text('Edit Aturan Komunitas');
+    $('#comm-rule-edit-id').val(rule.id);
+    $('#comm-rule-title-input').val(rule.title || '');
+    $('#comm-rule-desc-input').val(rule.description || '');
+  } else {
+    $('#comm-rule-modal-title').text('Tambah Aturan Komunitas');
+    $('#comm-rule-edit-id').val('');
+    $('#comm-rule-title-input').val('');
+    $('#comm-rule-desc-input').val('');
+  }
+  $('#comm-rule-modal').removeClass('hidden');
+}
+
+function submit_community_rule_form(e) {
+  if (e) e.preventDefault();
+  const c = window.activeCommunity;
+  if (!c) return;
+  const editId = ($('#comm-rule-edit-id').val() || '').trim();
+  const title = ($('#comm-rule-title-input').val() || '').trim();
+  const description = ($('#comm-rule-desc-input').val() || '').trim();
+  const url = editId
+    ? `/api/communities/${encodeURIComponent(c.slug)}/rules/${encodeURIComponent(editId)}`
+    : `/api/communities/${encodeURIComponent(c.slug)}/rules`;
+
   $.ajax({
     type: 'POST',
-    url: `/api/communities/${encodeURIComponent(window.activeCommunity.slug)}/members/${encodeURIComponent(targetUsername)}/role`,
+    url: url,
     contentType: 'application/json',
-    data: JSON.stringify({ role: role }),
-    success: function () { load_community_members(); },
-    error: function (xhr) { handle_ajax_error(xhr, 'Gagal mengubah peran.'); }
+    data: JSON.stringify({ title: title, description: description }),
+    success: function (res) {
+      $('#comm-rule-modal').addClass('hidden');
+      if (res && Array.isArray(res.rules)) {
+        window.activeCommunity.rules = res.rules;
+        render_community_rules_views();
+      }
+    },
+    error: function (xhr) { handle_ajax_error(xhr, 'Gagal menyimpan aturan.'); }
+  });
+}
+
+function confirm_delete_community_rule(ruleId) {
+  const c = window.activeCommunity;
+  if (!c) return;
+  open_mod_confirm_modal({
+    title: 'Hapus Aturan Komunitas',
+    message: 'Hapus aturan ini? Postingan dan komentar yang sudah ada tidak akan dihapus secara otomatis.',
+    askReason: false,
+    confirmLabel: 'Hapus Aturan',
+    onConfirm: function () {
+      $.post(`/api/communities/${encodeURIComponent(c.slug)}/rules/${encodeURIComponent(ruleId)}/delete`, function (res) {
+        if (res && Array.isArray(res.rules)) {
+          window.activeCommunity.rules = res.rules;
+          render_community_rules_views();
+        }
+      }).fail(function (xhr) { handle_ajax_error(xhr, 'Gagal menghapus aturan.'); });
+    }
+  });
+}
+
+function switch_community_mod_subtab(sub) {
+  window.activeModSubtab = sub;
+  $('.comm-mod-subtab').removeClass('bg-primary-container text-on-primary').addClass('bg-surface-container text-on-surface');
+  $(`#modsub-${sub}`).removeClass('bg-surface-container text-on-surface').addClass('bg-primary-container text-on-primary');
+  $('#comm-mod-reports-box, #comm-mod-bans-box, #comm-mod-logs-box').addClass('hidden');
+  $('#mod-report-status-filter-wrap').addClass('hidden');
+
+  if (sub === 'reports') {
+    $('#comm-mod-reports-box').removeClass('hidden');
+    $('#mod-report-status-filter-wrap').removeClass('hidden');
+    load_community_moderation_reports();
+  } else if (sub === 'bans') {
+    $('#comm-mod-bans-box').removeClass('hidden');
+    load_community_bans();
+  } else if (sub === 'logs') {
+    $('#comm-mod-logs-box').removeClass('hidden');
+    load_community_moderation_logs();
+  }
+}
+
+function load_community_moderation_reports() {
+  const c = window.activeCommunity;
+  if (!c || !c.can_manage) return;
+  const statusFilter = $('#mod-report-status-filter').val() || 'pending';
+  $.ajax({
+    type: 'GET',
+    url: `/api/communities/${encodeURIComponent(c.slug)}/moderation/reports?status=${encodeURIComponent(statusFilter)}`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const reports = res.reports || [];
+      if (res.counts && typeof res.counts.pending === 'number') {
+        window.activeCommunity.pending_reports_count = res.counts.pending;
+        if (res.counts.pending > 0) $('#cdtab-mod-badge').text(res.counts.pending).removeClass('hidden');
+        else $('#cdtab-mod-badge').addClass('hidden');
+      }
+      if (reports.length === 0) {
+        $('#comm-mod-reports-box').html('<div class="bg-surface-container-lowest rounded-xl p-6 text-center text-on-surface-variant font-body-sm shadow-sm">Tidak ada laporan dalam kategori ini.</div>');
+        return;
+      }
+      let html = '';
+      reports.forEach(r => {
+        const snap = r.target_snapshot || {};
+        const excerpt = snap.comment || snap.content || '';
+        const dispStatus = r.community_status || r.status || 'pending';
+        const notesHtml = (r.moderation_notes || []).map(n => `
+          <div class="text-xs bg-surface-container-low rounded-lg px-2.5 py-1.5 text-on-surface-variant">
+            <strong>@${escapeHtml(n.author)}</strong> (${escapeHtml(n.role || 'mod')}): ${escapeHtml(n.note || '')}
+          </div>
+        `).join('');
+        html += `
+          <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-2.5">
+            <div class="flex items-start justify-between gap-2 flex-wrap">
+              <div>
+                <span class="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container text-[11px] font-semibold uppercase">${escapeHtml(r.target_type)}</span>
+                <span class="ml-1.5 font-label-sm font-bold text-on-surface">${escapeHtml(r.reason_label || r.reason)}</span>
+                <div class="font-caption text-caption text-on-surface-variant mt-0.5">
+                  Terlapor: <strong>@${escapeHtml(r.target_author || '-')}</strong> · Pelapor: @${escapeHtml(r.reporter_id || '-')} · ${time2str(new Date(r.created_at))}
+                </div>
+              </div>
+              <span class="px-2.5 py-0.5 rounded-full bg-surface-container text-on-surface text-[11px] font-semibold uppercase">${escapeHtml(dispStatus)}</span>
+            </div>
+            ${excerpt ? `<div class="p-2.5 rounded-lg bg-surface-container-low text-xs text-on-surface italic">"${escapeHtml(excerpt)}"</div>` : ''}
+            ${r.description ? `<p class="text-xs text-on-surface-variant m-0">Detail pelapor: ${escapeHtml(r.description)}</p>` : ''}
+            ${notesHtml ? `<div class="flex flex-col gap-1">${notesHtml}</div>` : ''}
+            <div class="pt-2 border-t border-surface-container flex flex-col gap-2">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <select id="mod-rep-status-${r._id}" class="px-2.5 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant/40 text-xs">
+                  <option value="pending" ${dispStatus === 'pending' ? 'selected' : ''}>Pending</option>
+                  <option value="reviewed" ${dispStatus === 'reviewed' ? 'selected' : ''}>Reviewed</option>
+                  <option value="resolved" ${dispStatus === 'resolved' ? 'selected' : ''}>Resolved</option>
+                  <option value="dismissed" ${dispStatus === 'dismissed' ? 'selected' : ''}>Dismissed</option>
+                </select>
+                <select id="mod-rep-action-${r._id}" class="px-2.5 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant/40 text-xs">
+                  <option value="none">Tanpa Tindakan Tambahan</option>
+                  ${r.target_type === 'post' ? '<option value="delete_post">Hapus Postingan</option>' : ''}
+                  ${(r.target_type === 'comment' || r.target_type === 'reply') ? '<option value="delete_comment">Hapus Komentar</option>' : ''}
+                  <option value="kick_user">Keluarkan Penulis</option>
+                  <option value="ban_user">Ban Penulis</option>
+                </select>
+              </div>
+              <div class="flex items-center gap-2">
+                <input id="mod-rep-note-${r._id}" type="text" maxlength="500" placeholder="Catatan tindakan moderator..." class="flex-1 px-3 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant/40 text-xs"/>
+                <button type="button" onclick="submit_community_report_review('${r._id}')" class="px-3.5 py-1.5 rounded-full bg-primary-container text-on-primary font-label-sm text-xs border-0 cursor-pointer hover:bg-primary">Simpan</button>
+              </div>
+            </div>
+          </div>
+        `;
+      });
+      $('#comm-mod-reports-box').html(html);
+    },
+    error: function (xhr) { handle_ajax_error(xhr, 'Gagal memuat antrean laporan.'); }
+  });
+}
+
+function submit_community_report_review(reportId) {
+  const c = window.activeCommunity;
+  if (!c) return;
+  const statusVal = $(`#mod-rep-status-${reportId}`).val();
+  const actionVal = $(`#mod-rep-action-${reportId}`).val() || 'none';
+  const noteVal = ($(`#mod-rep-note-${reportId}`).val() || '').trim();
+  const sendUpdate = function () {
+    $.ajax({
+      type: 'POST',
+      url: `/api/communities/${encodeURIComponent(c.slug)}/moderation/reports/${encodeURIComponent(reportId)}`,
+      contentType: 'application/json',
+      data: JSON.stringify({ status: statusVal, action: actionVal, note: noteVal }),
+      success: function () {
+        load_community_moderation_reports();
+      },
+      error: function (xhr) { handle_ajax_error(xhr, 'Gagal memperbarui laporan.'); }
+    });
+  };
+  if (actionVal !== 'none') {
+    open_mod_confirm_modal({
+      title: 'Konfirmasi Tindakan Laporan',
+      message: `Jalankan tindakan "${actionVal}" sekaligus memperbarui status laporan menjadi "${statusVal}"?`,
+      askReason: false,
+      confirmLabel: 'Jalankan',
+      onConfirm: sendUpdate
+    });
+  } else {
+    sendUpdate();
+  }
+}
+
+function load_community_bans() {
+  const c = window.activeCommunity;
+  if (!c || !c.can_manage) return;
+  $.ajax({
+    type: 'GET',
+    url: `/api/communities/${encodeURIComponent(c.slug)}/bans`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const bans = res.bans || [];
+      if (bans.length === 0) {
+        $('#comm-mod-bans-box').html('<div class="bg-surface-container-lowest rounded-xl p-6 text-center text-on-surface-variant font-body-sm shadow-sm">Tidak ada pengguna yang sedang di-ban.</div>');
+        return;
+      }
+      let html = '';
+      bans.forEach(b => {
+        const avatar = sanitizeAvatarUrl(b.profile_pic_real);
+        html += `
+          <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <img src="${avatar}" alt="${escapeHtml(b.profile_name)}" class="w-10 h-10 rounded-full object-cover shrink-0"/>
+              <div class="min-w-0">
+                <div class="font-label-md font-bold text-on-surface truncate">${escapeHtml(b.profile_name)} (@${escapeHtml(b.user_id)})</div>
+                <div class="font-caption text-caption text-on-surface-variant">Di-ban oleh @${escapeHtml(b.banned_by)} · ${b.reason ? 'Alasan: ' + escapeHtml(b.reason) : 'Tanpa alasan'}</div>
+              </div>
+            </div>
+            <button type="button" onclick="confirm_unban_community_member('${escapeHtml(b.user_id)}')" class="px-3 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface text-caption border-0 cursor-pointer shrink-0">Cabut Ban</button>
+          </div>
+        `;
+      });
+      $('#comm-mod-bans-box').html(html);
+    },
+    error: function (xhr) { handle_ajax_error(xhr, 'Gagal memuat daftar ban.'); }
+  });
+}
+
+function load_community_moderation_logs() {
+  const c = window.activeCommunity;
+  if (!c || !c.can_manage) return;
+  $.ajax({
+    type: 'GET',
+    url: `/api/communities/${encodeURIComponent(c.slug)}/moderation/logs`,
+    success: function (res) {
+      if (res.result !== 'success') return;
+      const logs = res.logs || [];
+      if (logs.length === 0) {
+        $('#comm-mod-logs-box').html('<div class="bg-surface-container-lowest rounded-xl p-6 text-center text-on-surface-variant font-body-sm shadow-sm">Belum ada riwayat tindakan moderasi.</div>');
+        return;
+      }
+      let html = '';
+      logs.forEach(l => {
+        html += `
+          <div class="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="px-2 py-0.5 rounded-full bg-surface-container text-on-surface text-[11px] font-semibold">${escapeHtml(l.action_type)}</span>
+              <span class="font-caption text-caption text-on-surface-variant">${time2str(new Date(l.created_at))}</span>
+            </div>
+            <div class="text-xs text-on-surface">
+              <strong>@${escapeHtml(l.actor_username)}</strong>
+              ${l.target_user ? ` → @${escapeHtml(l.target_user)}` : ''}
+              ${l.target_type ? ` (${escapeHtml(l.target_type)})` : ''}
+            </div>
+            ${l.reason ? `<div class="text-xs text-on-surface-variant italic">Alasan: ${escapeHtml(l.reason)}</div>` : ''}
+          </div>
+        `;
+      });
+      $('#comm-mod-logs-box').html(html);
+    },
+    error: function (xhr) { handle_ajax_error(xhr, 'Gagal memuat riwayat moderasi.'); }
   });
 }
 
